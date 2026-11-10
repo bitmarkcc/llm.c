@@ -201,9 +201,18 @@ class MoEBlock(nn.Module):
         # zero where it was not selected. Wasteful at E=16 but it keeps the whole batch in
         # one matmul per expert, which is what a GPU wants; a gather/scatter dispatch is
         # the optimisation if E grows.
+        #
+        # The skip below is CPU-ONLY ON PURPOSE. bool() on a device tensor forces a
+        # device-to-host sync, and this loop would do E of them per block -- 128 per
+        # forward pass at L=8, E=16 -- which serialises the whole pipeline. It also earns
+        # nothing at GPU batch sizes: across B*T tokens each picking K of E experts, every
+        # expert is selected by somebody long before B*T reaches the thousands, so the
+        # branch never fires while still paying for every sync. On CPU with B=4 it does
+        # fire, and there a sync is free.
+        cheap_skip = h.device.type == "cpu"
         for e in range(self.E):
             w = (gates * (gi == e)).sum(-1, keepdim=True)
-            if not bool((w > 0).any()):
+            if cheap_skip and not bool((w > 0).any()):
                 continue
             fh = F.gelu(F.linear(h, self.fcw[e].weight(), self.fcb[e]), approximate="tanh")
             out = out + w * F.linear(fh, self.fcprojw[e].weight(), self.fcprojb[e])
@@ -222,19 +231,59 @@ class Trunk(nn.Module):
         self.blocks = nn.ModuleList(
             [MoEBlock(g, l, params, offs, sub[l], gen) for l in range(g["TRUNK_LAYERS"])])
 
-    def forward(self, idx, targets):
+    def hidden(self, idx):
         B, T = idx.shape
         x = self.wte[idx] + self.wpe[:T]
         for blk in self.blocks:
             x = blk(x)
-        x = F.layer_norm(x, (x.shape[-1],), self.lnfw, self.lnfb)
-        logits = F.linear(x, self.wte)        # weight-tied, no bias
-        return F.cross_entropy(logits.view(-1, logits.size(-1)), targets.reshape(-1))
+        return F.layer_norm(x, (x.shape[-1],), self.lnfw, self.lnfb)
+
+    def forward(self, idx, targets):
+        logits = F.linear(self.hidden(idx), self.wte)   # weight-tied, no bias
+        return mean_cross_entropy(logits.view(-1, logits.size(-1)), targets.reshape(-1))
+
+    def per_window_loss(self, idx, targets):
+        """Mean loss for EACH sequence separately, shape (B,).
+
+        The gate is scored on a single 64-token window, so what decides pass or fail is
+        not the mean improvement but the spread across windows. Nothing else here can
+        measure that."""
+        logits = F.linear(self.hidden(idx), self.wte)
+        logp = F.log_softmax(logits, dim=-1)
+        nll = -logp.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+        return nll.mean(dim=1)
+
+
+def mean_cross_entropy(logits, targets):
+    """Mean cross-entropy, spelled WITHOUT F.cross_entropy.
+
+    F.cross_entropy is log_softmax followed by nll_loss, and nll_loss's HIP kernel dies
+    with hipErrorIllegalState on the ROCm 6.3.3 / torch 2.14 / gfx906 build this was
+    brought up on. Not a size effect and nothing to do with this model: 128 rows of
+    random logits with no model attached is enough to kill it, and the serialized-kernel
+    traceback lands in at::_ops::nll_loss_forward.
+
+    log_softmax then gather is the same arithmetic -- identical to cross_entropy for
+    reduction='mean' with no class weights, no ignore_index and no label smoothing --
+    and uses only kernels that work. It also runs on CPU, so there is one code path.
+
+    Costs one extra (rows, V) tensor for the log-probabilities, which at B=256, T=64,
+    V=16384 is 1 GiB and is the thing to watch when raising --batch.
+    """
+    logp = F.log_softmax(logits, dim=-1)
+    return -logp.gather(1, targets.unsqueeze(1)).squeeze(1).mean()
 
 
 # ---------------------------------------------------------------------------------
 # Data. The shards are llm.c .bin: 256 int32 header (magic 20240520, version 1, ntok)
 # then uint16 tokens.
+
+# The tail of every shard is reserved for held-out evaluation and batches() never walks
+# into it. Without this the held-out windows overlap the training walk and the generalisation
+# estimate is optimistic for the one reason that matters here -- it would hide exactly the
+# over-training we are trying to detect.
+HOLDOUT_FRAC = 0.2
+
 
 class Shards:
     def __init__(self, pattern, device):
@@ -243,26 +292,105 @@ class Shards:
             sys.exit(f"no corpus shards match {pattern!r}")
         self.device = device
 
+    def _load(self, path):
+        header = np.fromfile(path, dtype=np.int32, count=256)
+        if header[0] != 20240520 or header[1] != 1:
+            sys.exit(f"{path}: not an llm.c .bin shard")
+        return np.fromfile(path, dtype=np.uint16, offset=1024)
+
     def batches(self, B, T, steps, seed):
+        """NOTE the walk is SEQUENTIAL from a random start -- pos advances by B*T and only
+        re-randomises when the training region runs out. That is normal for LM training,
+        but it means the per-step loss printed during a run tracks document difficulty as
+        much as the model, so it must NOT be read as a learning curve. Use the held-out
+        numbers for that."""
         rng = np.random.default_rng(seed)
         order = rng.permutation(len(self.files))
         fi = 0
-        toks, pos = None, 0
+        toks, pos, limit = None, 0, 0
         for _ in range(steps):
             need = B * T + 1
-            while toks is None or pos + need > len(toks):
-                path = self.files[order[fi % len(order)]]
+            while toks is None or pos + need > limit:
+                toks = self._load(self.files[order[fi % len(order)]])
                 fi += 1
-                header = np.fromfile(path, dtype=np.int32, count=256)
-                if header[0] != 20240520 or header[1] != 1:
-                    sys.exit(f"{path}: not an llm.c .bin shard")
-                toks = np.fromfile(path, dtype=np.uint16, offset=1024)
-                pos = int(rng.integers(0, max(1, len(toks) - need)))
+                limit = int(len(toks) * (1.0 - HOLDOUT_FRAC))
+                pos = int(rng.integers(0, max(1, limit - need)))
             buf = torch.from_numpy(toks[pos:pos + need].astype(np.int64))
             pos += B * T
             x = buf[:-1].view(B, T).to(self.device, non_blocking=True)
             y = buf[1:].view(B, T).to(self.device, non_blocking=True)
             yield x, y
+
+    def holdout(self, n, T, seed):
+        """n windows of T+1 tokens from the RESERVED tail. Fixed seed, so every run in a
+        sweep is scored on exactly the same tokens and the comparison is apples to apples.
+
+        n*T predictions instead of the verifier's 63: at n=256, T=64 that is 16,128, which
+        cuts the standard error by ~16x. The verifier's own window is one 63-token sample
+        and is far too noisy to tune a trainer against."""
+        rng = np.random.default_rng(seed)
+        out = []
+        per = max(1, (n + len(self.files) - 1) // len(self.files))
+        for path in self.files:
+            toks = self._load(path)
+            lo = int(len(toks) * (1.0 - HOLDOUT_FRAC))
+            hi = len(toks) - (T + 1)
+            for _ in range(per):
+                if hi <= lo or len(out) >= n:
+                    break
+                p = int(rng.integers(lo, hi))
+                out.append(toks[p:p + T + 1].astype(np.int64))
+            if len(out) >= n:
+                break
+        if not out:
+            sys.exit("no held-out windows available -- shards too short?")
+        return torch.from_numpy(np.stack(out))
+
+
+@torch.no_grad()
+def holdout_loss(model, windows, dev, chunk=64):
+    """Mean loss over the held-out windows. Every window has the same prediction count,
+    so a plain mean over equal-size chunks is the right weighting."""
+    was_training = model.training
+    model.eval()
+    total, seen = 0.0, 0
+    for i in range(0, len(windows), chunk):
+        w = windows[i:i + chunk].to(dev)
+        total += model(w[:, :-1], w[:, 1:]).item() * w.shape[0]
+        seen += w.shape[0]
+    if was_training:
+        model.train()
+    return total / seen
+
+
+def delta_report(model, g, sub):
+    """Delta magnitude against the weights it perturbs, per matrix type.
+
+    Adam moves each parameter by about `lr` per step almost independently of gradient
+    scale, so steps*lr -- not the token count -- bounds this ratio, and batch raises the
+    token count without raising it.
+
+    DO NOT read a large ratio as over-training. Measured on the reserved held-out set,
+    improvement rises monotonically through 208% (60 steps -0.004, 480 +0.063, 960 +0.163,
+    2000 +0.226), so a rank-4 delta exceeding the weights it perturbs still generalises --
+    it only occupies a 4-dimensional subspace, which is why it can be large in norm
+    without replacing the model. This report is here to characterise a run, not to
+    condemn one."""
+    names = {4: "qkvw", 6: "attprojw", 10: "fcw", 12: "fcprojw", 16: "routerw"}
+    agg = {}
+    with torch.no_grad():
+        for (t, _, _, _, _), mod in lora_modules(model, entry_list(g, sub), RANK):
+            b = float(mod.w0.double().pow(2).mean().sqrt())
+            d = float((mod.A @ mod.B).double().pow(2).mean().sqrt())
+            agg.setdefault(t, []).append((b, d))
+    print("\ndelta vs base weights (a ratio near 100% means over-trained):")
+    worst = 0.0
+    for t in sorted(agg):
+        mb = sum(b for b, _ in agg[t]) / len(agg[t])
+        md = sum(d for _, d in agg[t]) / len(agg[t])
+        worst = max(worst, md / mb)
+        print(f"  {names[t]:<10} base rms {mb:.6f}  delta rms {md:.6f}  ratio {md / mb:7.1%}")
+    return worst
 
 
 # ---------------------------------------------------------------------------------
@@ -279,6 +407,174 @@ class Shards:
 
 FACTOR_MAGIC = b"BTMF"
 FACTOR_VERSION = 1
+
+
+def read_factors(path):
+    """Inverse of write_factors. Only needed for --eval-window: the normal flow never
+    reads a factor file back, the C miner does."""
+    with open(path, "rb") as f:
+        if f.read(4) != FACTOR_MAGIC:
+            sys.exit(f"{path}: not a factor file")
+        ver, L, n_mat, r = struct.unpack("<IIII", f.read(16))
+        if ver != FACTOR_VERSION:
+            sys.exit(f"{path}: version {ver}, expected {FACTOR_VERSION}")
+        entries = [struct.unpack("<BBhII", f.read(12)) for _ in range(n_mat)]
+        nA = sum(o * r for (_, _, _, o, _) in entries)
+        nB = sum(r * i for (_, _, _, _, i) in entries)
+        A = np.fromfile(f, dtype=np.float32, count=nA)
+        B = np.fromfile(f, dtype=np.float32, count=nB)
+    if A.size != nA or B.size != nB:
+        sys.exit(f"{path}: short read ({A.size}/{nA} A, {B.size}/{nB} B)")
+    return L, r, entries, A, B
+
+
+def sub_from_entries(entries, L):
+    """Recover the expert selection from the type-10 entries, the way the C side does."""
+    sub = [[] for _ in range(L)]
+    for (t, l, e, _, _) in entries:
+        if t == 10:
+            sub[l].append(e)
+    return [sorted(s) for s in sub]
+
+
+def lora_modules(model, entries, r):
+    """Walk the entry list and yield (entry, module) pairs, asserting shapes agree."""
+    for (t, l, e, out_dim, in_dim) in entries:
+        blk = model.blocks[l]
+        mod = (blk.fcw[e] if t == 10 else blk.fcprojw[e] if t == 12
+               else {4: blk.qkvw, 6: blk.attprojw, 16: blk.routerw}[t])
+        if tuple(mod.A.shape) != (out_dim, r) or tuple(mod.B.shape) != (r, in_dim):
+            sys.exit(f"entry (t={t} l={l} e={e}) is {out_dim}x{in_dim} in the file but "
+                     f"A{tuple(mod.A.shape)} B{tuple(mod.B.shape)} here")
+        yield (t, l, e, out_dim, in_dim), mod
+
+
+@torch.no_grad()
+def gate_stats(model, windows, dev, entries, A, Bf, r, shift, chunk=64):
+    """Per-window improvement distribution, and the fraction of windows this record would
+    PASS the gate on.
+
+    The gate is `improvement >= base_loss * 2^-shift` evaluated on ONE 64-token window
+    whose index derives from the record's delta bytes -- so from the miner's side the
+    window is a fair coin drawn after the deltas are fixed. The pass fraction here IS the
+    probability that an honest record of this quality is accepted. A mean improvement far
+    above the threshold means nothing if the per-window spread is comparable.
+    """
+    loras = [m for m in model.modules() if isinstance(m, LoRA)]
+    saved = [(m.A.clone(), m.B.clone()) for m in loras]
+
+    def run():
+        out = []
+        for i in range(0, len(windows), chunk):
+            w = windows[i:i + chunk].to(dev)
+            out.append(model.per_window_loss(w[:, :-1], w[:, 1:]).cpu())
+        return torch.cat(out)
+
+    for m in loras:
+        m.A.zero_()
+        m.B.zero_()
+    base = run()
+
+    ia = ib = 0
+    for (_, _, _, out_dim, in_dim), mod in lora_modules(model, entries, r):
+        na, nb = out_dim * r, r * in_dim
+        mod.A.copy_(torch.from_numpy(A[ia:ia + na].reshape(out_dim, r)).to(dev))
+        mod.B.copy_(torch.from_numpy(Bf[ib:ib + nb].reshape(r, in_dim)).to(dev))
+        ia += na
+        ib += nb
+    delta = run()
+
+    for m, (a, b) in zip(loras, saved):
+        m.A.copy_(a)
+        m.B.copy_(b)
+
+    imp = (base - delta).double()
+    need = base.double() / (2.0 ** shift)
+    passes = (imp >= need)
+    q = torch.tensor([0.05, 0.25, 0.50, 0.75, 0.95], dtype=torch.float64)
+
+    print(f"\nper-window gate statistics over {len(windows)} windows "
+          f"(gate shift {shift}, threshold = base / {2 ** shift})")
+    print(f"  base loss        mean {base.mean():.6f}  sd {base.std():.6f}")
+    print(f"  improvement      mean {imp.mean():+.6f}  sd {imp.std():.6f}")
+    print(f"  threshold        mean {need.mean():+.6f}")
+    print("  improvement quantiles  "
+          + "  ".join(f"p{int(p * 100)} {v:+.4f}"
+                      for p, v in zip(q.tolist(), torch.quantile(imp, q).tolist())))
+    frac = passes.double().mean().item()
+    print(f"  PASS FRACTION    {frac:.1%}  ({int(passes.sum())}/{len(windows)} windows)")
+    se = imp.std().item() / len(windows) ** 0.5
+    print(f"  mean improvement standard error over this many windows: {se:.6f}")
+    print(f"\n  A single-window gate accepts this record {frac:.0%} of the time. The mean"
+          f"\n  improvement is {imp.mean():+.4f} against a threshold of {need.mean():+.4f};"
+          f" the per-window sd"
+          f"\n  is {imp.std():.4f}, so the spread{'  DOMINATES' if imp.std() > abs(imp.mean() - need.mean()) else ' is smaller than'}"
+          f" the margin.")
+    return frac
+
+
+def eval_window(g, params, path, factors_path, dev, seed):
+    """Evaluate ONE 64-token window at zero delta and, optionally, with factors loaded.
+
+    This exists to answer a question nothing else can: does this model compute the same
+    thing the C verifier does? The verifier prints `DIAG base` and `float-delta` for its
+    val window (B=1, T=64, derived from the record's delta bytes), so running the same
+    tokens through here and comparing both numbers says whether a disagreement is in the
+    BASE FORWARD or in how the delta is APPLIED. A trainer whose loss falls while the
+    verifier's rises is exactly the case this distinguishes.
+    """
+    toks = [int(t) for t in open(path).read().split()]
+    if len(toks) < 2:
+        sys.exit(f"{path}: need at least 2 token ids, got {len(toks)}")
+    print(f"window: {path}, {len(toks)} tokens -> {len(toks) - 1} predictions")
+
+    if factors_path:
+        fL, fr, entries, A, B = read_factors(factors_path)
+        if fL != g["TRUNK_LAYERS"] or fr != RANK:
+            sys.exit(f"{factors_path}: L={fL} r={fr}, this build is "
+                     f"L={g['TRUNK_LAYERS']} r={RANK}")
+        sub = sub_from_entries(entries, fL)
+        print(f"factors: {factors_path}, {len(entries)} entries, experts {sub}")
+    else:
+        entries = None
+        rng = np.random.default_rng(seed)
+        sub = [sorted(rng.choice(g["MOE_E"], EXPERTS_PER_BLOCK, replace=False).tolist())
+               for _ in range(g["TRUNK_LAYERS"])]
+
+    gen = torch.Generator(device=dev).manual_seed(seed)
+    model = Trunk(g, params, None, sub, gen).to(dev)
+    model.eval()
+    x = torch.tensor(toks[:-1], dtype=torch.long, device=dev).unsqueeze(0)
+    y = torch.tensor(toks[1:], dtype=torch.long, device=dev).unsqueeze(0)
+
+    # A is random at init but B is zero, so the delta is EXACTLY zero -- zeroing both
+    # anyway so the claim does not depend on that.
+    with torch.no_grad():
+        for m in model.modules():
+            if isinstance(m, LoRA):
+                m.A.zero_()
+                m.B.zero_()
+        base = model(x, y).item()
+    print(f"\n  zero-delta loss  {base:.6f}    <-- compare with the verifier's DIAG base")
+
+    if entries is not None:
+        ia = ib = 0
+        with torch.no_grad():
+            for (_, _, _, out_dim, in_dim), mod in lora_modules(model, entries, fr):
+                na, nb = out_dim * fr, fr * in_dim
+                mod.A.copy_(torch.from_numpy(A[ia:ia + na].reshape(out_dim, fr)).to(dev))
+                mod.B.copy_(torch.from_numpy(B[ib:ib + nb].reshape(fr, in_dim)).to(dev))
+                ia += na
+                ib += nb
+            delta = model(x, y).item()
+        print(f"  with-factors     {delta:.6f}    <-- compare with the verifier's "
+              f"DIAG float-delta")
+        print(f"  improvement      {base - delta:+.8f}  (positive = better)")
+
+    print("\nReading the comparison:")
+    print("  both match the verifier  -> forward AND apply agree; look elsewhere")
+    print("  base matches, delta not  -> the delta is applied differently here")
+    print("  base does not match      -> the base forward differs; bisect the blocks")
 
 
 def entry_list(g, sub):
@@ -338,6 +634,24 @@ def main():
                          "block_hash so every miner at a height trains on the same tokens")
     ap.add_argument("--device", default=None)
     ap.add_argument("--dtype", default="fp32", choices=["fp32", "bf16", "fp16"])
+    ap.add_argument("--holdout", type=int, default=256,
+                    help="held-out windows, from each shard's reserved tail, scored "
+                         "before and after training; 0 disables")
+    ap.add_argument("--holdout-seed", type=int, default=7,
+                    help="fixed so every run in a sweep is scored on the same tokens")
+    ap.add_argument("--gate-stats", action="store_true",
+                    help="with --eval-factors: report the per-window improvement "
+                         "distribution and the fraction of windows this record would "
+                         "pass the gate on, then exit")
+    ap.add_argument("--gate-shift", type=int, default=7,
+                    help="BTM_GATE_SHIFT; the gate needs improvement >= base * 2^-shift")
+    ap.add_argument("--eval-window", default=None,
+                    help="file of whitespace-separated token ids: evaluate this ONE "
+                         "window and exit, instead of training. Compare against the C "
+                         "verifier's DIAG base / float-delta for the same window")
+    ap.add_argument("--eval-factors", default=None,
+                    help="with --eval-window, also load these factors and report the "
+                         "delta loss and the implied improvement")
     args = ap.parse_args()
 
     dev = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -350,6 +664,27 @@ def main():
     params, tip = load_state(args.state, g, dev)
     n = sum(p.numel() for p in params)
     print(f"state: {args.state}, {n:,} params, tip {tip[:8].hex()}...")
+
+    if args.eval_window:
+        eval_window(g, params, args.eval_window, args.eval_factors, dev, args.seed)
+        return
+
+    if args.gate_stats:
+        if not args.eval_factors:
+            sys.exit("--gate-stats needs --eval-factors")
+        fL, fr, entries, A, Bf = read_factors(args.eval_factors)
+        if fL != g["TRUNK_LAYERS"] or fr != RANK:
+            sys.exit(f"{args.eval_factors}: L={fL} r={fr}, this build is "
+                     f"L={g['TRUNK_LAYERS']} r={RANK}")
+        sub = sub_from_entries(entries, fL)
+        print(f"factors: {args.eval_factors}, {len(entries)} entries, experts {sub}")
+        gen = torch.Generator(device=dev).manual_seed(args.seed)
+        model = Trunk(g, params, None, sub, gen).to(dev)
+        model.eval()
+        data = Shards(args.corpus, dev)
+        hw = data.holdout(args.holdout, args.seqlen, args.holdout_seed)
+        gate_stats(model, hw, dev, entries, A, Bf, fr, args.gate_shift)
+        return
 
     # Expert selection. Free choice, so this just needs to be reproducible and spread --
     # it does NOT have to match the C miner's mt19937 walk, because the selection travels
@@ -374,6 +709,12 @@ def main():
     print(f"train: B={args.batch} T={args.seqlen} steps={args.steps} -> {tok:,} tokens"
           f"   lr={args.lr}  dtype={args.dtype}  data seed {data_seed}")
 
+    hw = data.holdout(args.holdout, args.seqlen, args.holdout_seed) if args.holdout else None
+    if hw is not None:
+        before = holdout_loss(model, hw, dev)
+        print(f"held-out: {len(hw)} windows x {args.seqlen} tokens from the reserved "
+              f"tail (seed {args.holdout_seed}), loss before {before:.6f}", flush=True)
+
     model.train()
     for step, (x, y) in enumerate(
             data.batches(args.batch, args.seqlen, args.steps, data_seed)):
@@ -387,6 +728,13 @@ def main():
         opt.step()
         if step % max(1, args.steps // 20) == 0 or step == args.steps - 1:
             print(f"step {step:6d}/{args.steps}  loss {loss.item():.6f}", flush=True)
+
+    if hw is not None:
+        after = holdout_loss(model, hw, dev)
+        print(f"\nheld-out loss {before:.6f} -> {after:.6f}   "
+              f"improvement {before - after:+.6f}  (positive = better)")
+        print("  this is the number that predicts the gate, NOT the per-step losses above")
+    delta_report(model, g, sub)
 
     n_ent, nA, nB = write_factors(args.out, g, sub, model)
     print(f"\nwrote {args.out}: {n_ent} entries, {nA:,} A floats + {nB:,} B floats "
