@@ -366,6 +366,13 @@ train_gpt2_btm_trunk: train_gpt2_btm_trunk.c
 eval_gpt2_btm_trunk_f32: eval_gpt2_btm_trunk_f32.c
 	$(CC) -O2 $(FP_STRICT) $(INCLUDES) $^ -lm $(OUTPUT_FILE)
 
+# Offline tool for gas measurement: split a chain file into one file per record, plus the
+# state blob, as src/test/dynamicalgo_gas_tests.cpp in the bitmark repo expects them.
+# Record sizes vary (the corpus proof's depth tracks the leaf index), so the boundaries
+# have to come from btmmoe_record_size_h rather than from a previously printed size.
+btm_split_chain: dev/btm_split_chain.c
+	$(CC) -O2 -I. $(INCLUDES) $^ -lm $(OUTPUT_FILE)
+
 eval_gpt2_btm_trunk_f32.wasm: eval_gpt2_btm_trunk_f32.c
 	$(WASI_CLANG) --target=wasm32-wasip1 --sysroot=$(WASI_SYSROOT) -O2 $(FP_STRICT) $^ -o $@ -nodefaultlibs -lc $(WASI_BUILTINS)
 

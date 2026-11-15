@@ -1440,7 +1440,7 @@ void gpt2_build_base_trunk(GPT2 *model, int depth, uchar* cp, size_t cp_bytes) {
         } else {
             size_t off = 0;
             while (off < cp_bytes) {
-                size_t rsz = btmmoe_record_size_h(cp + off, cp_bytes - off, TRUNK_CHANNELS, MOE_H, MOE_E);
+                size_t rsz = btmmoe_record_size_h(cp + off, cp_bytes - off, TRUNK_CHANNELS, MOE_H, MOE_E, TRUNK_VOCAB);
                 if (rsz == 0) break;
                 if (memcmp(cp + off, cache_tip, 32) == 0) { need_init = 0; start_off = off + rsz; break; }
                 off += rsz;
@@ -1465,17 +1465,18 @@ void gpt2_build_base_trunk(GPT2 *model, int depth, uchar* cp, size_t cp_bytes) {
     {
         size_t o2 = 0; // tip must reflect the FULL chain end, walk for the last head
         while (o2 < cp_bytes) {
-            size_t rsz = btmmoe_record_size_h(cp + o2, cp_bytes - o2, TRUNK_CHANNELS, MOE_H, MOE_E);
+            size_t rsz = btmmoe_record_size_h(cp + o2, cp_bytes - o2, TRUNK_CHANNELS, MOE_H, MOE_E, TRUNK_VOCAB);
             if (rsz == 0) break;
             last_head_off = o2;
             o2 += rsz;
         }
     }
     while (off < cp_bytes) {
-        size_t rsz = btmmoe_record_size_h(cp + off, cp_bytes - off, TRUNK_CHANNELS, MOE_H, MOE_E);
+        size_t rsz = btmmoe_record_size_h(cp + off, cp_bytes - off, TRUNK_CHANNELS, MOE_H, MOE_E, TRUNK_VOCAB);
         if (rsz == 0) { fprintf(stderr, "malformed trunk chain record at offset %zu\n", off); exit(EXIT_FAILURE); }
         if (btmmoe_apply_record_h(model->params_memory, cp + off, rsz,
-                                  TRUNK_LAYERS, TRUNK_CHANNELS, MOE_E, MOE_H, model->param_sizes, moe_offsets) != 0) {
+                                  TRUNK_LAYERS, TRUNK_CHANNELS, MOE_E, MOE_H, TRUNK_VOCAB,
+                                  model->param_sizes, moe_offsets) != 0) {
             fprintf(stderr, "failed to apply trunk chain record at offset %zu\n", off); exit(EXIT_FAILURE);
         }
         applied_any = 1;
@@ -1687,9 +1688,19 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
     }
     }
 
-    // canonical entry order per layer: qkvw(4), attprojw(6), routerw(16),
-    // then the chosen experts ascending slot order: (10, 12) per expert
-    int n_mat = L * (3 + 2 * TRUNK_EXPERTS_PER_BLOCK);
+    // CANONICAL ENTRY ORDER: wte(0) once, then per layer qkvw(4), attprojw(6),
+    // routerw(16), then the chosen experts in ascending slot order: (10, 12) per expert.
+    //
+    // wte comes FIRST and is the only entry with no layer dimension. It is also the only
+    // one that can change what a token looks like at the OUTPUT -- wte is weight-tied as
+    // the lm_head -- and the chain ran without it long enough to measure what that costs:
+    // the state asymptoted just above the corpus's unigram entropy (7.50 nats, state
+    // 7.79) with improvement per record decaying as e^(-4.13 dL) toward that floor,
+    // because no parameter anywhere encoded how often a token occurs. See
+    // btmmoe_lora_dims_r for the full argument. Adding it is backward compatible: the
+    // verifier applies whatever entries a record carries and enforces no canonical list,
+    // so records written before this still parse and score unchanged.
+    int n_mat = 1 + L * (3 + 2 * TRUNK_EXPERTS_PER_BLOCK);
     int r = BTM2_RANK;
     int* mtype = (int*)mallocCheck(n_mat * sizeof(int));
     int* mlayer = (int*)mallocCheck(n_mat * sizeof(int));
@@ -1702,12 +1713,23 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
     size_t* foff = (size_t*)mallocCheck(n_mat * sizeof(size_t));
     size_t nA = 0, nB = 0, nW = 0;
     int im = 0;
+    {   // wte (type 0): no layer, so no layer term in the offset. A is (V, r), which is
+        // r features with a free coefficient per token -- the shape unigram structure
+        // needs. 68,608 floats at r=4, i.e. ~19% on a 358 KB record.
+        int out, in;
+        btmmoe_lora_dims_r(0, C, MOE_E, TRUNK_VOCAB, &out, &in);
+        mtype[im] = 0; mlayer[im] = 0; mexpert[im] = -1; mout[im] = out; min_[im] = in;
+        woff[im] = moe_offsets[0];
+        aoff[im] = nA; boff[im] = nB; foff[im] = nW;
+        nA += (size_t)out * r; nB += (size_t)r * in; nW += (size_t)out * in;
+        im++;
+    }
     for (int l = 0; l < L; l++) {
         const int dense_types[3] = {4, 6, 16};
         for (int di = 0; di < 3; di++) {
             int type = dense_types[di];
             int out, in;
-            btmmoe_lora_dims_r(type, C, MOE_E, &out, &in);
+            btmmoe_lora_dims_r(type, C, MOE_E, TRUNK_VOCAB, &out, &in);
             mtype[im] = type; mlayer[im] = l; mexpert[im] = -1; mout[im] = out; min_[im] = in;
             woff[im] = moe_offsets[type] + (size_t)l * (model.param_sizes[type] / L);
             aoff[im] = nA; boff[im] = nB; foff[im] = nW;
@@ -2310,7 +2332,7 @@ int main(int argc, char** argv) {
         fcloseCheck(cpf);
         size_t off = 0;
         while (off < cp_bytes) {
-            size_t rsz = btmmoe_record_size_h(cp + off, cp_bytes - off, TRUNK_CHANNELS, MOE_H, MOE_E);
+            size_t rsz = btmmoe_record_size_h(cp + off, cp_bytes - off, TRUNK_CHANNELS, MOE_H, MOE_E, TRUNK_VOCAB);
             if (rsz == 0) { printf("malformed chain file\n"); exit(1); }
             if (off + rsz == cp_bytes) {
                 if (!block_hash) block_hash = (uchar*)mallocCheck(32);

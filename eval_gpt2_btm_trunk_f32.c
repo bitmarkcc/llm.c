@@ -1510,7 +1510,7 @@ void gpt2_build_from_chain_trunk(GPT2 *model, uchar* cp, size_t cp_bytes, size_t
             // score, which would make the improvement come out as zero.
             size_t off = 0;
             while (off < cp_limit) {
-                size_t rsz = btmmoe_record_size_h(cp + off, cp_limit - off, TRUNK_CHANNELS, MOE_H, MOE_E);
+                size_t rsz = btmmoe_record_size_h(cp + off, cp_limit - off, TRUNK_CHANNELS, MOE_H, MOE_E, TRUNK_VOCAB);
                 if (rsz == 0) break;
                 if (memcmp(cp + off, cache_tip, 32) == 0) { need_init = 0; start_off = off + rsz; break; }
                 off += rsz;
@@ -1540,17 +1540,18 @@ void gpt2_build_from_chain_trunk(GPT2 *model, uchar* cp, size_t cp_bytes, size_t
         // file: the cache stores the state at cp_limit.
         size_t o2 = 0;
         while (o2 < cp_limit) {
-            size_t rsz = btmmoe_record_size_h(cp + o2, cp_limit - o2, TRUNK_CHANNELS, MOE_H, MOE_E);
+            size_t rsz = btmmoe_record_size_h(cp + o2, cp_limit - o2, TRUNK_CHANNELS, MOE_H, MOE_E, TRUNK_VOCAB);
             if (rsz == 0) break;
             last_head_off = o2;
             o2 += rsz;
         }
     }
     while (off < cp_limit) {
-        size_t rsz = btmmoe_record_size_h(cp + off, cp_limit - off, TRUNK_CHANNELS, MOE_H, MOE_E);
+        size_t rsz = btmmoe_record_size_h(cp + off, cp_limit - off, TRUNK_CHANNELS, MOE_H, MOE_E, TRUNK_VOCAB);
         if (rsz == 0) { BTMLOG("error: malformed trunk chain record at offset %zu\n", off); BTM_ABORT(); }
         if (btmmoe_apply_record_h(model->params_memory, cp + off, rsz,
-                                  TRUNK_LAYERS, TRUNK_CHANNELS, MOE_E, MOE_H, model->param_sizes, moe_offsets) != 0) {
+                                  TRUNK_LAYERS, TRUNK_CHANNELS, MOE_E, MOE_H, TRUNK_VOCAB,
+                                  model->param_sizes, moe_offsets) != 0) {
             BTMLOG("error: failed to apply trunk chain record at offset %zu\n", off); BTM_ABORT();
         }
         applied_any = 1;
@@ -1641,7 +1642,7 @@ static int btmv_proof_window(const uchar* rec, size_t rec_len, const uchar prev_
         const unsigned char* e = rec + BTM2_HEADER_BYTES;
         size_t left = rec_len - BTM2_HEADER_BYTES;
         for (uint16_t i = 0; i < n_ent; i++) {
-            size_t esz = btmmoe_entry_size_h(e, left, TRUNK_CHANNELS, MOE_H, MOE_E);
+            size_t esz = btmmoe_entry_size_h(e, left, TRUNK_CHANNELS, MOE_H, MOE_E, TRUNK_VOCAB);
             if (esz == 0 || esz > left) {
                 BTMLOG("no valid solution: malformed entry %u\n", i);
                 btm_free(preimage);
@@ -1748,8 +1749,8 @@ static int btmv_score(GPT2* model, const uchar* rec, size_t rec_len,
         if (0) {
 #else
         if (btmmoe_apply_record_h(model->params_memory, rec, rec_len,
-                                  TRUNK_LAYERS, TRUNK_CHANNELS, MOE_E, MOE_H, model->param_sizes,
-                                  moe_offsets) != 0) {
+                                  TRUNK_LAYERS, TRUNK_CHANNELS, MOE_E, MOE_H, TRUNK_VOCAB,
+                                  model->param_sizes, moe_offsets) != 0) {
 #endif
             BTMLOG("no valid solution: cannot apply the scored record\n");
             return 1;
@@ -1824,7 +1825,7 @@ int gpt2_eval_trunk(float* ploss, float* pbase_loss, uchar* block_hash,
 
     size_t off = 0, last_off = 0, last_size = 0, prev_off = (size_t)-1;
     while (off < cp_bytes) {
-        size_t rsz = btmmoe_record_size_h(cp + off, cp_bytes - off, TRUNK_CHANNELS, MOE_H, MOE_E);
+        size_t rsz = btmmoe_record_size_h(cp + off, cp_bytes - off, TRUNK_CHANNELS, MOE_H, MOE_E, TRUNK_VOCAB);
         if (rsz == 0) { BTMLOG("error: malformed trunk chain record at offset %zu\n", off); return 1; }
         if (off + rsz >= cp_bytes) { last_off = off; last_size = rsz; }
         else { prev_off = off; }
@@ -1980,7 +1981,7 @@ typedef struct {
 
 static int btmv_fold_one(const unsigned char* rec, size_t len, void* c) {
     btmv_fold_ctx* f = (btmv_fold_ctx*)c;
-    if (btmmoe_apply_record_h(f->model->params_memory, rec, len, TRUNK_LAYERS, TRUNK_CHANNELS, MOE_E, MOE_H,
+    if (btmmoe_apply_record_h(f->model->params_memory, rec, len, TRUNK_LAYERS, TRUNK_CHANNELS, MOE_E, MOE_H, TRUNK_VOCAB,
                               f->model->param_sizes, f->moe) != 0) {
         f->err = 1;
         return -1;
@@ -2185,6 +2186,7 @@ int verify(const unsigned char* anchor_hash,
     btmv_write_ctx wc;
     wc.params = model.params_memory; wc.err = 0;
     if (btmmoe_record_ranges_h(nonce, nonce_len, TRUNK_LAYERS, TRUNK_CHANNELS, MOE_E, MOE_H,
+                               TRUNK_VOCAB,
                                model.param_sizes, moe_offsets,
                                btmv_write_range, &wc) != 0 || wc.err) {
         BTMLOG("no valid solution: cannot persist the folded state\n");

@@ -110,11 +110,30 @@ HONEST LIMITS OF THE ABOVE, because the exponent rests on it:
   * THE NOISE FLOOR IS THE REAL CONSTRAINT, not the exponent. At 480 steps sd/mean = 0.41:
     the window-to-window noise is 41% of the signal. No threshold can cleanly separate
     work levels through that -- whatever passes honest records at 80% admits a cheaper
-    record at some real rate. The fix is multi-window scoring (k windows cuts sd by
-    sqrt(k); at k=16, sd -> 0.010 and a bar just under the honest mean would exclude a
-    quarter-effort record almost entirely) and it is GAS-INFEASIBLE here: k windows is k
-    times the forward tokens and GC_SIMD is already 94.3% of its cap with one. It needs
-    the smaller geometry (L=8, E=16, H=192, ~70M params) to buy the headroom.
+    record at some real rate. The fix is multi-window scoring: k windows cuts sd by
+    sqrt(k), and at k=16 sd -> 0.010, where a bar just under the honest mean would exclude
+    a quarter-effort record almost entirely.
+
+    AND SHRINKING THE MODEL DOES NOT BUY IT. This comment used to end "it is
+    GAS-INFEASIBLE here: GC_SIMD is already 94.3% of its cap with one [window]. It needs
+    the smaller geometry (L=8, E=16, H=192, ~70M params) to buy the headroom." The shrink
+    landed (2026-11-04) and gas was re-measured on it (2026-11-15, via the now-committed
+    src/test/dynamicalgo_gas_tests.cpp in the bitmark repo):
+
+        SIMD      96%  -> 52.30%      IO_BYTES  50.1% -> 17.96%
+        SIMD_MEM  89%  -> 49.96%      IO_CALLS   3.1% ->  2.10%
+
+    A factor of 1.84, so ONE AND NINE TENTHS windows fit -- not sixteen. k=16 is 8.4x over
+    the SIMD cap. And scored tokens cost proportionally however they are bought: a 4x
+    longer window is the price of 4 windows, so the most sd reduction available inside the
+    current caps is sqrt(1.9) = 1.38x against the 4x k=16 was for. Multi-window scoring is
+    therefore NOT reachable by shrinking. It needs a higher GC_SIMD cap -- that limit is
+    derived from a 0.5 s time slice, so there may be honest room -- or a far smaller model.
+
+    A forward-MAC count predicted 52.3% to within 1.3% (70.68M -> 39.42M MACs/token,
+    ratio 0.558), so the next geometry change can be costed without a full run. Re-measure
+    anyway: the 94.3% above went on being quoted as a live constraint for eleven days
+    after the geometry it described had been replaced.
   * SO THE EXPONENT SETS THE PASS RATE, NOT THE EFFORT LEVEL. The effort level is set by
     the retargeting equilibrium -- where ~1/4 of attempts fail at whatever strategy miners
     actually use. Pinning it is a model-size decision, not a constant.
@@ -132,6 +151,33 @@ sd 0.067 and a 120-step shortcut mean 0.0217 / sd 0.040, from which 1/64 passed 
 miners 60% and the shortcut 0.23% -- a ~65x advantage against 1.75x at 1/128. Those were
 n=4 each and the 0.23% was a Gaussian-tail extrapolation from four points. On this base the
 same exponent passes honest miners 20%, so the conclusion inverted.
+
+RE-MEASURED ON THE CURRENT GEOMETRY (2026-11-15), with a GPU trainer and an instrument the
+earlier numbers did not have: dev/btm_train_torch.py --gate-stats scores a candidate on 256
+RESERVED held-out windows, i.e. 16,128 predictions against the gate's own 63, so the
+per-window DISTRIBUTION is visible rather than one sample of it.
+
+    record                      mean improvement   per-window sd   pass rate at 1/128
+    2000 steps, B=64                   +0.226          0.155             85.9%
+     480 steps, B=64                   +0.063          0.068             45.7%
+    forged: random factors at the
+    same magnitude, NO training        -0.017          0.030              0.4%
+
+1/128 survives this. A full-effort record is accepted ~86% of the time, a record sitting
+exactly on the threshold is the coin flip it ought to be, and a record carrying no work at
+all passes 0.4% of windows. A forger gets no sweet spot by scaling: mean damage grows
+about quadratically in delta magnitude while the spread grows only linearly, so both a
+0.3x and a 3x random delta pass 0/256.
+
+BUT 0.4% IS NOT ZERO, AND THE WINDOW IS GRINDABLE. Its index is a deterministic function
+of delta bytes the MINER controls, and testing a candidate costs an apply plus two
+64-token forwards -- milliseconds. So a forger re-rolls the window without retraining:
+~250 attempts, seconds of GPU time, against hours for an honest record. Commit-then-
+evaluate stops a miner TARGETING a window it already knows; it does not stop grinding for
+a lucky one. Deriving the index from the block hash INCLUDING THE NONCE would price each
+re-roll at a proof-of-work attempt, at the cost that a miner could no longer check its own
+record before committing work to it. UNRESOLVED -- and worth resolving before an
+activation height freezes the rule.
 */
 #define BTM_GATE_SHIFT 7
 #define BTM_GATE_FRACTION (1.0f / (float)(1u << BTM_GATE_SHIFT))
@@ -608,22 +654,60 @@ static inline size_t btmmoe_expert_matrix_offset_h(int type, int layer, int expe
 
 // LoRA dims for dense-LoRA (delta_type 1) tensors in trunk models: attention
 // matrices plus the router matrix (type 16, (E, C) per layer slice)
-static inline int btmmoe_lora_dims_r(int type, int C, int E, int* out, int* in) {
-    if      (type == 4)  { *out = 3*C; *in = C; }
+//! Dimensions of a dense LoRA'd matrix, DERIVED from the type -- never read out of the
+//! record, so a hostile entry cannot declare its own shape.
+//!
+//! TYPE 0 IS wte, and it is the odd one out in two ways. It has no layer dimension, so
+//! its slice is the whole tensor and `layer` must be 0 (callers below enforce that). And
+//! it needs V, which is why every function in this family carries V: param_sizes[0] is
+//! Vp*C with Vp the PADDED vocab, so V cannot be recovered from it.
+//!
+//! WHY wte IS IN THE RECORD AT ALL. It was not, until measurement showed why it had to
+//! be. wte is weight-tied as the lm_head, genesis fills it at random, and with no entry
+//! covering it the output projection was a fixed random 768->V map for the life of the
+//! chain: the model could learn how to compute, but had no parameter anywhere that says
+//! what a given token looks like at the output. Measured consequence -- the state
+//! asymptoted just above the corpus's UNIGRAM entropy (7.50 nats; the state reached 7.79
+//! and improvement per record decayed as e^(-4.13 dL) toward that floor). A rank-r entry
+//! here gives A shape (V, r): r learnable features with a free coefficient per token,
+//! which is exactly the shape unigram structure needs and the chain previously had none
+//! of. One column of A can simply be log p.
+//!
+//! Adding this type is backward compatible: the verifier applies whatever entries a
+//! record carries and enforces no canonical list, so records written before it (which
+//! have no type-0 entry) still parse, apply and score unchanged.
+static inline int btmmoe_lora_dims_r(int type, int C, int E, int V, int* out, int* in) {
+    if      (type == 0)  { *out = V;   *in = C; }  // wte / lm_head: no layer dimension
+    else if (type == 4)  { *out = 3*C; *in = C; }
     else if (type == 6)  { *out = C;   *in = C; }
     else if (type == 16) { *out = E;   *in = C; }
     else return -1;
     return 0;
 }
 
-static inline size_t btmmoe_entry_size_h(const unsigned char* e, size_t max_bytes, int C, int H, int E) {
+//! Base offset of a dense LoRA'd matrix, and the guard that keeps type 0 honest. Shared
+//! by the apply and the range walk so the two cannot drift: a range the walk misses is a
+//! weight the node never persists.
+static inline int btmmoe_lora_base(int type, int layer, int L, const size_t* param_sizes,
+                                   const size_t* tensor_offsets, size_t* base) {
+    if (type == 0) {
+        if (layer != 0) return -1;      // wte is not per-layer; a nonzero layer is malformed
+        *base = tensor_offsets[0];
+        return 0;
+    }
+    *base = tensor_offsets[type] + (size_t)layer * (param_sizes[type] / (size_t)L);
+    return 0;
+}
+
+static inline size_t btmmoe_entry_size_h(const unsigned char* e, size_t max_bytes,
+                                         int C, int H, int E, int V) {
     if (max_bytes < 4) return 0;
     int type = e[0];
     int dtype = e[2];
     int r = e[3];
     if (dtype == BTM2_DELTA_LORA_INT8) {
         int out, in;
-        if (btmmoe_lora_dims_r(type, C, E, &out, &in) != 0) return 0;
+        if (btmmoe_lora_dims_r(type, C, E, V, &out, &in) != 0) return 0;
         if (r <= 0) return 0;
         return 4 + 4 + (size_t)out * r + (size_t)r * in;
     }
@@ -652,13 +736,14 @@ static inline size_t btmmoe_entry_size_h(const unsigned char* e, size_t max_byte
     return 0;
 }
 
-static inline size_t btmmoe_record_size_h(const unsigned char* rec, size_t max_bytes, int C, int H, int E) {
+static inline size_t btmmoe_record_size_h(const unsigned char* rec, size_t max_bytes,
+                                          int C, int H, int E, int V) {
     if (max_bytes < BTM2_HEADER_BYTES) return 0;
     uint16_t n_entries;
     memcpy(&n_entries, rec + 32, 2);
     size_t off = BTM2_HEADER_BYTES;
     for (uint16_t i = 0; i < n_entries; i++) {
-        size_t esz = btmmoe_entry_size_h(rec + off, max_bytes - off, C, H, E);
+        size_t esz = btmmoe_entry_size_h(rec + off, max_bytes - off, C, H, E, V);
         if (esz == 0 || off + esz > max_bytes) return 0;
         off += esz;
     }
@@ -666,14 +751,14 @@ static inline size_t btmmoe_record_size_h(const unsigned char* rec, size_t max_b
 }
 
 static inline int btmmoe_apply_record_h(float* params, const unsigned char* rec, size_t rec_bytes,
-                                        int L, int C, int E, int H,
+                                        int L, int C, int E, int H, int V,
                                         const size_t* param_sizes, const size_t* tensor_offsets) {
     uint16_t n_entries;
     memcpy(&n_entries, rec + 32, 2);
     const unsigned char* e = rec + BTM2_HEADER_BYTES;
     size_t left = rec_bytes - BTM2_HEADER_BYTES;
     for (uint16_t i = 0; i < n_entries; i++) {
-        size_t esz = btmmoe_entry_size_h(e, left, C, H, E);
+        size_t esz = btmmoe_entry_size_h(e, left, C, H, E, V);
         if (esz == 0 || esz > left) return -1;
         int type = e[0];
         int layer = e[1];
@@ -684,15 +769,16 @@ static inline int btmmoe_apply_record_h(float* params, const unsigned char* rec,
             // contents are checked by the verifier's scoring path, not here.
         } else if (dtype == BTM2_DELTA_LORA_INT8) {
             int out, in;
-            btmmoe_lora_dims_r(type, C, E, &out, &in);
+            if (btmmoe_lora_dims_r(type, C, E, V, &out, &in) != 0) return -1;
             uint16_t sA, sB;
             memcpy(&sA, e + 4, 2);
             memcpy(&sB, e + 6, 2);
             const int8_t* A = (const int8_t*)(e + 8);
             const int8_t* B = A + (size_t)out * r;
-            size_t slice = param_sizes[type] / (size_t)L;
-            btm2_apply_lora_int8(params + tensor_offsets[type] + (size_t)layer * slice,
-                                 out, in, r, A, B, sA, sB);
+            size_t base;
+            if (btmmoe_lora_base(type, layer, L, param_sizes, tensor_offsets, &base) != 0)
+                return -1;
+            btm2_apply_lora_int8(params + base, out, in, r, A, B, sA, sB);
         } else if (dtype == BTM2_DELTA_LORA_EXPERT) {
             int out, in;
             btmmoe_expert_dims_h(type, C, H, &out, &in);
@@ -746,7 +832,7 @@ static inline int btmmoe_apply_record_h(float* params, const unsigned char* rec,
 //! state that disagrees with the one this block scored. Any change to the apply's offset
 //! arithmetic has to change here too.
 static inline int btmmoe_record_ranges_h(const unsigned char* rec, size_t rec_bytes,
-                                         int L, int C, int E, int H,
+                                         int L, int C, int E, int H, int V,
                                          const size_t* param_sizes,
                                          const size_t* tensor_offsets,
                                          void (*cb)(void*, size_t, size_t), void* ctx) {
@@ -755,7 +841,7 @@ static inline int btmmoe_record_ranges_h(const unsigned char* rec, size_t rec_by
     const unsigned char* e = rec + BTM2_HEADER_BYTES;
     size_t left = rec_bytes - BTM2_HEADER_BYTES;
     for (uint16_t i = 0; i < n_entries; i++) {
-        size_t esz = btmmoe_entry_size_h(e, left, C, H, E);
+        size_t esz = btmmoe_entry_size_h(e, left, C, H, E, V);
         if (esz == 0 || esz > left) return -1;
         int type = e[0];
         int layer = e[1];
@@ -763,8 +849,15 @@ static inline int btmmoe_record_ranges_h(const unsigned char* rec, size_t rec_by
         if (dtype == BTM2_DELTA_CORPUS_PROOF) {
             /* carries the scored window, not a delta: touches no weight */
         } else if (dtype == BTM2_DELTA_LORA_INT8) {
-            size_t slice = param_sizes[type] / (size_t)L;
-            cb(ctx, tensor_offsets[type] + (size_t)layer * slice, slice);
+            /* out*in, not the slice: identical for types 4/6/16, and for type 0 it is
+             * V*C where the slice would be the PADDED Vp*C. Reporting the pad would make
+             * the node persist rows the apply never writes. */
+            int out, in;
+            if (btmmoe_lora_dims_r(type, C, E, V, &out, &in) != 0) return -1;
+            size_t base;
+            if (btmmoe_lora_base(type, layer, L, param_sizes, tensor_offsets, &base) != 0)
+                return -1;
+            cb(ctx, base, (size_t)out * (size_t)in);
         } else if (dtype == BTM2_DELTA_LORA_EXPERT) {
             int out, in;
             btmmoe_expert_dims_h(type, C, H, &out, &in);

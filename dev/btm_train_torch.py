@@ -224,22 +224,28 @@ class Trunk(nn.Module):
         super().__init__()
         self.g = g
         C, V = g["TRUNK_CHANNELS"], g["TRUNK_VOCAB"]
-        self.register_buffer("wte", params[0].view(V, C), persistent=False)
+        # wte carries a delta now (record type 0). It is weight-tied, so one delta
+        # moves both the input embedding and the lm_head -- which is the point: it is the
+        # only parameter that can say what a token looks like at the OUTPUT.
+        self.wte = LoRA(params[0].view(V, C), RANK, gen)
         self.register_buffer("wpe", params[1].view(MAX_SEQ_LEN, C), persistent=False)
         self.register_buffer("lnfw", params[14].view(C), persistent=False)
         self.register_buffer("lnfb", params[15].view(C), persistent=False)
         self.blocks = nn.ModuleList(
             [MoEBlock(g, l, params, offs, sub[l], gen) for l in range(g["TRUNK_LAYERS"])])
 
-    def hidden(self, idx):
+    def hidden(self, idx, wte=None):
+        if wte is None:
+            wte = self.wte.weight()
         B, T = idx.shape
-        x = self.wte[idx] + self.wpe[:T]
+        x = wte[idx] + self.wpe[:T]
         for blk in self.blocks:
             x = blk(x)
         return F.layer_norm(x, (x.shape[-1],), self.lnfw, self.lnfb)
 
     def forward(self, idx, targets):
-        logits = F.linear(self.hidden(idx), self.wte)   # weight-tied, no bias
+        wte = self.wte.weight()         # materialise once: used at BOTH ends (tied)
+        logits = F.linear(self.hidden(idx, wte), wte)
         return mean_cross_entropy(logits.view(-1, logits.size(-1)), targets.reshape(-1))
 
     def per_window_loss(self, idx, targets):
@@ -248,7 +254,8 @@ class Trunk(nn.Module):
         The gate is scored on a single 64-token window, so what decides pass or fail is
         not the mean improvement but the spread across windows. Nothing else here can
         measure that."""
-        logits = F.linear(self.hidden(idx), self.wte)
+        wte = self.wte.weight()
+        logits = F.linear(self.hidden(idx, wte), wte)
         logp = F.log_softmax(logits, dim=-1)
         nll = -logp.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
         return nll.mean(dim=1)
@@ -376,7 +383,8 @@ def delta_report(model, g, sub):
     it only occupies a 4-dimensional subspace, which is why it can be large in norm
     without replacing the model. This report is here to characterise a run, not to
     condemn one."""
-    names = {4: "qkvw", 6: "attprojw", 10: "fcw", 12: "fcprojw", 16: "routerw"}
+    names = {0: "wte", 4: "qkvw", 6: "attprojw", 10: "fcw", 12: "fcprojw",
+             16: "routerw"}
     agg = {}
     with torch.no_grad():
         for (t, _, _, _, _), mod in lora_modules(model, entry_list(g, sub), RANK):
@@ -440,9 +448,12 @@ def sub_from_entries(entries, L):
 def lora_modules(model, entries, r):
     """Walk the entry list and yield (entry, module) pairs, asserting shapes agree."""
     for (t, l, e, out_dim, in_dim) in entries:
-        blk = model.blocks[l]
-        mod = (blk.fcw[e] if t == 10 else blk.fcprojw[e] if t == 12
-               else {4: blk.qkvw, 6: blk.attprojw, 16: blk.routerw}[t])
+        if t == 0:
+            mod = model.wte                  # no layer; see entry_list
+        else:
+            blk = model.blocks[l]
+            mod = (blk.fcw[e] if t == 10 else blk.fcprojw[e] if t == 12
+                   else {4: blk.qkvw, 6: blk.attprojw, 16: blk.routerw}[t])
         if tuple(mod.A.shape) != (out_dim, r) or tuple(mod.B.shape) != (r, in_dim):
             sys.exit(f"entry (t={t} l={l} e={e}) is {out_dim}x{in_dim} in the file but "
                      f"A{tuple(mod.A.shape)} B{tuple(mod.B.shape)} here")
@@ -578,11 +589,15 @@ def eval_window(g, params, path, factors_path, dev, seed):
 
 
 def entry_list(g, sub):
-    """Canonical entry order, matching gpt2_train_trunk: per layer qkvw(4), attprojw(6),
-    routerw(16), then each committed expert in ascending slot order as (fcw 10, fcprojw 12).
+    """Canonical entry order, matching gpt2_train_trunk: wte(0) ONCE, then per layer
+    qkvw(4), attprojw(6), routerw(16), then each committed expert in ascending slot order
+    as (fcw 10, fcprojw 12).
+
+    wte is first and has no layer -- its entry carries layer 0 by convention, which the C
+    side enforces (btmmoe_lora_base rejects a nonzero layer on type 0).
     """
     L, C, E, H = g["TRUNK_LAYERS"], g["TRUNK_CHANNELS"], g["MOE_E"], g["MOE_H"]
-    out = []
+    out = [(0, 0, -1, g["TRUNK_VOCAB"], C)]
     for l in range(L):
         out.append((4, l, -1, 3 * C, C))
         out.append((6, l, -1, C, C))
@@ -595,14 +610,10 @@ def entry_list(g, sub):
 
 def write_factors(path, g, sub, model):
     entries = entry_list(g, sub)
-    blocks = {(4, None): "qkvw", (6, None): "attprojw", (16, None): "routerw"}
     A_parts, B_parts = [], []
-    for (t, l, e, out_dim, in_dim) in entries:
-        blk = model.blocks[l]
-        mod = (blk.fcw[e] if t == 10 else blk.fcprojw[e] if t == 12
-               else getattr(blk, blocks[(t, None)]))
-        assert tuple(mod.A.shape) == (out_dim, RANK), (t, l, e, mod.A.shape)
-        assert tuple(mod.B.shape) == (RANK, in_dim), (t, l, e, mod.B.shape)
+    # lora_modules is the single entry -> module mapping and asserts the shapes, so the
+    # writer and the readers cannot drift apart.
+    for (t, l, e, out_dim, in_dim), mod in lora_modules(model, entries, RANK):
         A_parts.append(mod.A.detach().float().cpu().numpy().ravel())
         B_parts.append(mod.B.detach().float().cpu().numpy().ravel())
     with open(path, "wb") as f:
