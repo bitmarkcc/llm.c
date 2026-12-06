@@ -1837,8 +1837,14 @@ int gpt2_eval_trunk(float* ploss, float* pbase_loss, uchar* block_hash,
     // Previous record in the file, else an explicit block_hash, else the genesis state
     // id -- the same precedence the miner uses, and the last rung must match it or the
     // harness scores a window the miner never aimed at. On chain this whole ladder
-    // collapses to btmv_prev_head reading the newest solution-bearing slot block, which
-    // for the first record is the genesis commitment carrying BTM_GENESIS_STATE_ID.
+    // collapses to btmv_prev_head reading the newest ACCEPTED slot block, which for the
+    // first record is the genesis commitment carrying BTM_GENESIS_STATE_ID.
+    //
+    // THE FILE MUST THEREFORE HOLD ACCEPTED RECORDS ONLY, or this rung and the on-chain
+    // one describe different sequences. train_gpt2_btm_trunk appends regardless of the
+    // verdict unless BTM_NO_APPEND is set, announcing it as an experiment convenience --
+    // a chain file grown that way chains over records a real slot would have skipped, so
+    // depth-dependent figures read off one are not what a deployed chain would produce.
     if (prev_off != (size_t)-1) memcpy(prev_head, cp + prev_off, 32);
     else if (block_hash) memcpy(prev_head, block_hash, 32);
     else memcpy(prev_head, BTM_GENESIS_STATE_ID, 32);
@@ -2018,6 +2024,24 @@ static int btmv_prev_head(const btmchain* ch, unsigned char* buf, size_t cap,
                           unsigned char out[32]) {
     int n = btmchain_count(ch);
     for (int i = 0; i < n; i++) {
+        /* THE VERDICT IS CHECKED, and it has to be: chain.slot_block_solution is
+         * documented NOT verdict-gated, so it returns a REJECTED record's bytes just as
+         * readily as an accepted one's. Without this probe prev_head would advance over a
+         * record the fold never applied, and since the gate rejects ~27% of honest
+         * records by design, the first rejection would put the head chain and the state on
+         * different sequences -- after which every later record fails the chaining check
+         * and the slot stalls permanently. (This function's own doc comment always claimed
+         * the skip; the code did not do it until 2026-12.)
+         *
+         * Probing BEFORE fetching is also strictly cheaper: a verdict costs one I/O call
+         * and ZERO bytes, where a solution costs its full ~427 KB against the shared
+         * io_bytes budget. Skipping a rejected block unread beats reading and discarding. */
+        int v = btmchain_valid(ch, i);
+        if (v < 0) {
+            if (v != BTMCHAIN_NO_BLOCK) return -1;
+            continue;                   /* no block at this index */
+        }
+        if (v == 0) continue;           /* carried a solution, but it was NOT accepted */
         int sz = btmchain_solution(ch, i, buf, cap);
         if (sz > 0) {
             if (sz < 32) return 0;      /* too short to carry a head: not a record */
