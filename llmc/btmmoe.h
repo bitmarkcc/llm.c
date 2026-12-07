@@ -263,25 +263,38 @@ against discrimination -- at the median (t=1/2) the shortcut needs a 3.3 sigma w
 and honest work wins ~245x per minute; at the 25th percentile (t=3/4) it needs 2.2 sigma
 for ~12x, with three quarters of attempts landing instead of half.
 
-WHAT W=512, K=64, t=3/4 ACTUALLY GIVE. Derived, and checked against pow() to 5.6e-08
-across all 513 values of V:
+WHAT W=512, K=32, t=3/4 ACTUALLY GIVE:
 
-    loosening range (V -> 0)      2^-12 = 1/4096
-    tightening range (V -> W)     2^4   = 16x        <-- the weak axis, see below
-    step per block                2^(2/64) = +2.2%
-    binomial jitter               sigma_V = sqrt(W*t*(1-t)) = 9.8 -> +/-24% in g
-    recovery, 10x looser          ~142 blocks ~ 38 h
-    recovery, 100x looser         ~283 blocks ~ 3.1 days
+    loosening range (V -> 0)      2^-24 = 1/16.8M
+    tightening range (V -> W)     2^8   = 256x
+    step per block                2^(2/32) = +4.4%
+    binomial jitter               sigma_V = sqrt(W*t*(1-t)) = 9.8 -> +/-53% in g
+    recovery, 10x looser          ~71 blocks ~ 19 h
+    recovery, 100x looser         ~142 blocks ~ 1.6 days
 
-KNOWN LIMITATION: only 16x of TIGHTENING. The gate must track the improvement a miner can
-achieve in one 16-min block interval, and that scales with mining hardware; our own
-measurements come from one CPU thread at ~45 tokens/s, where a GPU would be ~1000x faster.
-If achievable improvement ever rises by more than 16x, V saturates at W, the loop loses
-its error signal in that direction, and the gate stops applying pressure -- the same
-degenerate state as targeting t=1. K=32 would give 256x (and halve recovery) at the cost
-of doubling the jitter to +/-53%; that is the first constant to revisit if saturation is
-ever observed. Loosening is generously ranged by comparison, which is the right asymmetry:
-a stalled chain produces NO useful work, while a too-easy gate still produces some.
+(The two recovery figures are the K=64 ones halved, which is what halving K does to the
+step; they were not re-derived independently.)
+
+WHY K WENT 64 -> 32 (2026-12). At K=64 this had only 16x of TIGHTENING, and the comment
+here flagged that as "the first constant to revisit if saturation is ever observed",
+noting that the measurements behind g_0 came from one CPU thread at ~45 tokens/s "where a
+GPU would be ~1000x faster". That stopped being hypothetical: the GPU trainer now sustains
+~15,000 tokens/s (~330x that thread), and giving records a delta on wte -- the output
+embedding, previously frozen at its random init and unreachable by any record -- produced
+a SINGLE record worth +1.42 nats where the prior regime yielded +0.1. Achievable
+improvement has already moved far more than 16x relative to whatever g_0 was calibrated
+against, so at K=64 V would pin at W immediately and the loop would lose its error signal
+in the tightening direction -- the degenerate state targeting t=1 was rejected for.
+
+THE COST IS REAL: jitter doubles to +/-53%. The gate's threshold now wobbles by half its
+value from binomial noise in V alone, on top of per-window scoring noise already measured
+at sd/mean ~= 1.0. Two independent sources of that size mean a record near the bar passes
+or fails substantially on luck. That is survivable because the gate is a long-run economic
+filter rather than a per-record verdict, but it is the argument for multi-window scoring
+getting the gas headroom it needs, not against it.
+
+Loosening stays generously ranged, which is the right asymmetry: a stalled chain produces
+NO useful work, while a too-easy gate still produces some.
 
 EXPECT A SLOW START. A fresh chain's achievable improvement collapses far faster than this
 rule averages: the measured E=32 chain fell ~100x between genesis and depth 3 (0.148 ->
@@ -289,11 +302,23 @@ rule averages: the measured E=32 chain fell ~100x between genesis and depth 3 (0
 roughly its first 3 days while the gate catches up. That is a slow controller meeting a
 fast transient, not a defect.
 
-NOT YET WIRED: verify() does not call solution_valid, so nothing computes V. This is the
-rule; the chain-access path that feeds it is the remaining work.
+WIRED. verify() counts the window through btmchain_count_valid (llmc/btmchain.h), which
+probes chain.slot_block_solution_valid per slot block, and feeds V and W to
+btmmoe_gate_fraction above. W=512 probes cost 512 I/O calls and ZERO bytes, against a
+budget of 4096 that the rest of a record's verification uses 86 of. An earlier version of
+this note said the path was missing; it was not, and the note outlived the gap.
 */
 #define BTM_GATE_WINDOW 512        //!< W: slot blocks counted (~5.7 days at 16 min)
-#define BTM_GATE_DAMP 64           //!< K: one extra valid solution moves g by 2^(2/K)
+//! K, as a BIT COUNT because the exact-power loop in btmmoe_gate_fraction indexes
+//! btmmoe_root2_ by it: bit b of the fractional part contributes 2^(2^b / K), which is
+//! root2_[BITS-1-b]. Writing K as a literal and leaving that indexing hardcoded is how
+//! you get a gate that computes a different power than it documents -- it would compile,
+//! run, and silently retarget to the wrong bar.
+#define BTM_GATE_DAMP_BITS 5
+#define BTM_GATE_DAMP (1 << BTM_GATE_DAMP_BITS)  //!< K: one extra valid solution moves g by 2^(2/K)
+#if BTM_GATE_DAMP_BITS > 6
+#error "btmmoe_root2_ only holds 2^(1/2^(n+1)) for n = 0..5, so K cannot exceed 64"
+#endif
 #define BTM_GATE_TARGET_NUM 3      //!< t = NUM/DEN of the window expected to be valid
 #define BTM_GATE_TARGET_DEN 4
 
@@ -321,10 +346,10 @@ static inline float btmmoe_gate_fraction(uint32_t valid, uint32_t window) {
     for (long i = 0; i > whole; i--) g *= 0.5;    /* exact */
     if (frac) {
         int neg = frac < 0;
-        long f = neg ? -frac : frac;              /* 0 < f < K = 2^6 */
-        for (int b = 0; b < 6; b++) {
-            if (f & (1L << b)) {                  /* bit b contributes 2^(2^b / 64) */
-                double r = btmmoe_root2_[5 - b];
+        long f = neg ? -frac : frac;              /* 0 < f < K = 2^BTM_GATE_DAMP_BITS */
+        for (int b = 0; b < BTM_GATE_DAMP_BITS; b++) {
+            if (f & (1L << b)) {                  /* bit b contributes 2^(2^b / K) */
+                double r = btmmoe_root2_[BTM_GATE_DAMP_BITS - 1 - b];
                 g = neg ? g / r : g * r;
             }
         }
