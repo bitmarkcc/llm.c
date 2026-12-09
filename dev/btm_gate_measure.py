@@ -302,7 +302,21 @@ def analyse(outdir, ts, ks, n_draw, seed):
 
 def score(args):
     sys.path.insert(0, HERE)
-    import torch
+    try:
+        import torch
+    except ImportError as e:
+        # On the musl rig libamdhip64 cannot be loaded by a plain interpreter: dlopen
+        # searches the MAIN PROGRAM's RUNPATH under musl (the calling object's under
+        # glibc), and the library carries an initial-exec TLS reference that is
+        # unsatisfiable once it is pulled in as a dependency. The wrapper preloads it and
+        # puts torch's own lib dir on the search path, which is the whole fix.
+        sys.exit(f"cannot import torch: {e}\n\n"
+                 "On a musl box with ROCm this is expected -- run it through the wrapper:\n"
+                 "    hip-python " + " ".join(sys.argv) + "\n"
+                 "which sets LD_PRELOAD=/usr/lib/libamdhip64.so.6 and\n"
+                 "LD_LIBRARY_PATH=<site-packages>/torch/lib. Both are inherited by the\n"
+                 "trainer subprocesses, so one wrapper at the top is enough; set\n"
+                 "BTM_PYTHON if they need to be launched some other way.")
     import btm_train_torch as T
 
     dev = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -335,7 +349,10 @@ def score(args):
         if os.path.exists(out):
             print(f"[skip] {out} exists")
             continue
-        cmd = [sys.executable, TRAINER, "--params", args.params, "--state", args.state,
+        # BTM_PYTHON exists for the musl/ROCm case: the wrapper's LD_PRELOAD is
+        # inherited, so sys.executable normally works, but if a rig ever needs the
+        # trainer launched differently this is the one place to say so.
+        cmd = [os.environ.get("BTM_PYTHON", sys.executable), TRAINER, "--params", args.params, "--state", args.state,
                "--corpus", args.corpus, "--out", out, "--steps", str(steps),
                "--batch", str(args.batch), "--seqlen", str(args.seqlen),
                "--seed", str(seed), "--data-seed", str(20260718 + seed),
@@ -417,7 +434,16 @@ def score(args):
             zero_delta(m)
             b = run_windows(m)
             gap = float(np.abs(b - base).max())
-            if gap > 1e-9:
+            # fp32 epsilon is 1.2e-7 and these losses are ~6, so ~1e-6 of disagreement is
+            # the floor: LoRA returns `w0 + A@B` as a fresh tensor where Frozen returns w0
+            # itself, and the two dispatch different kernels with different accumulation
+            # orders. A REAL failure -- expert selection actually changing the base -- is
+            # order 0.1..1 nats, four decades above this, so the tolerance is diagnostic
+            # at 1e-4 and nothing is lost by not demanding bit-equality.
+            #
+            # The improvement itself is immune either way: it is `b - delta` against THIS
+            # model's own zero-delta loss, never against the shared base.
+            if gap > 1e-4:
                 sys.exit(f"{p}: zero-delta loss differs from the shared base by {gap:.2e} "
                          "-- expert selection must not change the base model")
             set_delta(A, B, m, e2, r2)
@@ -534,7 +560,10 @@ def score(args):
                 print(f"[states] folded record {si}: base loss "
                       f"{state_base.mean():.6f} -> {folded.mean():.6f}   "
                       f"fold-through control max |diff| {gap:.2e}", flush=True)
-                if gap > 1e-6:
+                # Same fp32 floor as the zero-delta control above; a fold that landed
+                # in a copy leaves the base unchanged, which is a whole record's
+                # improvement away (~0.1..1 nats), not 1e-6.
+                if gap > 1e-4:
                     sys.exit("[states] FOLD DID NOT WRITE THROUGH to the shared parameter "
                              "storage -- the state series would be meaningless. Fold into "
                              "the `params` tensors explicitly instead.")
