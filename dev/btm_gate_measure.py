@@ -188,7 +188,7 @@ def decision_table(pops, forged_imp, forged_base, ts, ks, n_draw, seed, alpha_r=
     return out
 
 
-def analyse(outdir, ts, ks, n_draw, seed):
+def analyse(outdir, ts, ks, n_draw, seed, args):
     man_path = os.path.join(outdir, "manifest.json")
     if not os.path.exists(man_path):
         sys.exit(f"{man_path} not found -- run the score phase first")
@@ -264,6 +264,47 @@ def analyse(outdir, ts, ks, n_draw, seed):
     print("  honest = what an honest miner forfeits per ACCEPTED record at that deposit.")
     print("  * = below the resolution floor: bootstrap combinatorics, not data. Treat as")
     print("      'no passes observed' and read the CI upper bound instead.")
+
+    print("\n=== WHICH POPULATION IS THE EQUILIBRIUM? ===")
+    print("  The bar settles at the t-th percentile of whatever miners actually do, so the")
+    print("  decision table above has one block per CANDIDATE population and only one of")
+    print("  them is real. A population is an equilibrium only if, at its own bar, it is")
+    print("  the strategy with the most accepted records per minute. Records-per-minute")
+    print("  assumes blocks are UNCONTESTED -- only one record lands per slot block, and")
+    print("  with rival miners the game is best-attempt-wins, which favours full effort.")
+    mins = man.get("minutes") or {}
+    if args.minutes:
+        mins.update({kv.split("=")[0]: float(kv.split("=")[1])
+                     for kv in args.minutes.split(",") if kv})
+    if not mins:
+        print("  SKIPPED: no per-strategy wall clock. Pass --minutes "
+              "honest=9.72,shortcut=2.59 (or re-run the score phase, which now records "
+              "it in the manifest).")
+    else:
+        rng2 = np.random.default_rng(seed + 1)
+        all_pops = dict(groups)
+        all_pops["forged"] = (f_imp, f_base)
+        r_cache = {k: {n: attempts(i, b, k, n_draw, rng2)
+                       for n, (i, b) in all_pops.items()} for k in ks}
+        for k in ks:
+            for pop in groups:
+                for t in ts:
+                    g = float(np.quantile(r_cache[k][pop], 1.0 - t))
+                    rates = {}
+                    for n in groups:
+                        if n not in mins:
+                            continue
+                        rates[n] = float((r_cache[k][n] >= g).mean()) / mins[n]
+                    if not rates:
+                        continue
+                    win = max(rates, key=rates.get)
+                    second = sorted(rates.values(), reverse=True)
+                    margin = second[0] / second[1] if len(second) > 1 and second[1] > 0 \
+                        else float("inf")
+                    mark = "SELF-SUSTAINING" if win == pop else f"-> migrates to {win}"
+                    print(f"  k={k} bar from {pop:>8} at t={t:4.2f} (1/{1/g:7.1f}):  "
+                          + "  ".join(f"{n} {v:.4f}/min" for n, v in rates.items())
+                          + f"   {win} wins {margin:4.2f}x   {mark}")
 
     seq = load("state_series.npy")
     if seq is not None and seq.size:
@@ -343,6 +384,7 @@ def score(args):
             + [("shortcut", s, args.short_steps)
                for s in range(101, 101 + args.short_records)])
     made = {}
+    timings = {}
     for tag, seed, steps in jobs:
         out = os.path.join(args.outdir, f"rec-{tag}-s{seed}-{steps}.bin")
         made.setdefault(tag, []).append(out)
@@ -360,7 +402,9 @@ def score(args):
         print(f"[train] {tag} seed {seed} steps {steps} -> {out}", flush=True)
         t0 = time.time()
         subprocess.run(cmd, check=True)
-        print(f"[train] {time.time()-t0:.1f}s", flush=True)
+        el = time.time() - t0
+        timings.setdefault(tag, []).append(el)
+        print(f"[train] {el:.1f}s", flush=True)
 
     # ---- one model, scored many times -----------------------------------------------
     # The entry list and expert selection come from the FIRST honest record and are reused
@@ -580,7 +624,12 @@ def score(args):
         np.save(os.path.join(args.outdir, "state_series.npy"), np.array(series))
         print(f"[states] {len(series)} states x {len(fixed)} fixed variants", flush=True)
 
+    # Wall clock per strategy, because the t decision is a per-MINUTE comparison and
+    # pro-rata scaling gets it wrong: 480 steps measured 155 s against 2000 steps at
+    # 583 s, a ratio of 3.76x where scaling by steps predicts 4.17x. Fixed startup costs
+    # are a real part of a cheap record's bill.
     json.dump(dict(state=args.state, tip=tip[:8].hex(), geometry=g,
+                   minutes={k: sum(v) / len(v) / 60.0 for k, v in timings.items()},
                    windows=int(args.windows), holdout_seed=args.holdout_seed,
                    records=args.records, short_records=args.short_records,
                    steps=args.steps, short_steps=args.short_steps,
@@ -628,6 +677,9 @@ def main():
     ap.add_argument("--draws", type=int, default=200000,
                     help="bootstrap attempts per (population, k)")
     ap.add_argument("--seed", type=int, default=5)
+    ap.add_argument("--minutes", default="",
+                    help="per-strategy wall clock, e.g. honest=9.72,shortcut=2.59; "
+                         "overrides the manifest")
     args = ap.parse_args()
 
     if args.phase == "score":
@@ -636,7 +688,7 @@ def main():
         analyse(args.outdir,
                 [float(x) for x in args.t.split(",")],
                 [int(x) for x in args.k.split(",")],
-                args.draws, args.seed)
+                args.draws, args.seed, args)
 
 
 if __name__ == "__main__":
