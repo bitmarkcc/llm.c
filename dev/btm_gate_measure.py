@@ -142,6 +142,60 @@ def attempts(imp, base, k, n_draw, rng):
     return out
 
 
+def read_gate_constants(path):
+    """W, K and the in-code t, read from btmmoe.h rather than hardcoded.
+
+    Hardcoding them is exactly how this analysis goes stale: the geometry has moved twice
+    under figures that went on being quoted, and K itself went 64 -> 32 in 2026-12. If the
+    header cannot be read the caller must pass them, because a basin margin computed
+    against the wrong K is worse than no margin at all.
+    """
+    import re
+    try:
+        with open(path) as f:
+            txt = f.read()
+    except OSError:
+        return None          # the caller reports SKIPPED; it must not guess W or K
+
+    def define(name):
+        m = re.search(r"^#define\s+" + name + r"\s+(\d+)", txt, re.M)
+        return int(m.group(1)) if m else None
+
+    W = define("BTM_GATE_WINDOW")
+    bits = define("BTM_GATE_DAMP_BITS")
+    num, den = define("BTM_GATE_TARGET_NUM"), define("BTM_GATE_TARGET_DEN")
+    if W is None or bits is None:
+        return None
+    return dict(W=W, K=1 << bits, t_in_code=(num / den) if num and den else None)
+
+
+def crossover_bar(rates_by_name, mins, a, b, lo, hi):
+    """The bar at which the winner flips between strategies `a` and `b`.
+
+    Deterministic given the bootstrap sample -- the attempt ratios are drawn once and the
+    bar is swept over them -- so this is a plain bisection on a step function rather than
+    a search over a noisy one.
+
+    This is the number the basin width is measured against, and nothing else in the report
+    produces it: the decision table's bars are quantiles of a population, while this is a
+    property of the COMPETITION between two populations and exists independently of t.
+    """
+    def f(g):
+        ra = float((rates_by_name[a] >= g).mean()) / mins[a]
+        rb = float((rates_by_name[b] >= g).mean()) / mins[b]
+        return ra - rb
+    flo, fhi = f(lo), f(hi)
+    if (flo > 0) == (fhi > 0):
+        return None                      # one strategy wins across the whole range
+    for _ in range(80):
+        mid = (lo * hi) ** 0.5           # geometric, the bar spans decades
+        if (f(mid) > 0) == (flo > 0):
+            lo = mid
+        else:
+            hi = mid
+    return (lo * hi) ** 0.5
+
+
 def decision_table(pops, forged_imp, forged_base, ts, ks, n_draw, seed, alpha_r=1.0):
     """For each (population, t, k): the equilibrium bar, the forger's rate at it, and what
     that implies for the deposit.
@@ -305,6 +359,68 @@ def analyse(outdir, ts, ks, n_draw, seed, args):
                     print(f"  k={k} bar from {pop:>8} at t={t:4.2f} (1/{1/g:7.1f}):  "
                           + "  ".join(f"{n} {v:.4f}/min" for n, v in rates.items())
                           + f"   {win} wins {margin:4.2f}x   {mark}")
+
+    print("\n=== BASIN WIDTH vs THE CONTROLLER'S OWN JITTER ===")
+    print("  A basin is only a design target if the gate can STAY in it. The crossover bar")
+    print("  is where the winner flips, so the distance from a basin's equilibrium bar to")
+    print("  the crossover is the excursion needed to leave it -- and the retarget's own")
+    print("  binomial noise in V supplies excursions for free, in both directions.")
+    gate = read_gate_constants(args.gate_header) if args.gate_header else None
+    if args.window:
+        gate = dict(gate or {}, W=args.window)
+    if args.damp_bits:
+        gate = dict(gate or {}, K=1 << args.damp_bits)
+    if not gate or not mins:
+        print(f"  SKIPPED: need the gate constants (--gate-header {args.gate_header!r} "
+              "unreadable? pass --window/--damp-bits) and the per-strategy wall clock.")
+    else:
+        W, K = gate["W"], gate["K"]
+        tc = gate.get("t_in_code")
+        print(f"  W={W}  K={K}" + (f"  t in code = {tc:.2f}" if tc else ""))
+        names = [n for n in groups if n in mins]
+        for k in ks:
+            r = r_cache[k]
+            pooled = np.concatenate([r[n] for n in names])
+            lo, hi = float(np.quantile(pooled, 0.001)), float(np.quantile(pooled, 0.999))
+            if lo <= 0:
+                lo = max(1e-6, hi * 1e-4)   # the bar is a FRACTION of base loss, so > 0
+            gstar = (crossover_bar(r, mins, names[0], names[1], lo, hi)
+                     if len(names) >= 2 else None)
+            if gstar is None:
+                print(f"  k={k}: no crossover in [1/{1/hi:.0f}, 1/{1/lo:.0f}] -- one "
+                      "strategy wins at every bar, so there is only one basin")
+                continue
+            print(f"  k={k}: crossover at g = 1/{1/gstar:.1f}  "
+                  f"({gstar*base.mean():.4f} nats at this base loss)")
+            for pop in names:
+                for t in ts:
+                    geq = float(np.quantile(r[pop], 1.0 - t))
+                    # Only this population's OWN basin, and only where it actually holds.
+                    rates = {n: float((r[n] >= geq).mean()) / mins[n] for n in names}
+                    if max(rates, key=rates.get) != pop:
+                        continue
+                    sigma_V = (W * t * (1.0 - t)) ** 0.5
+                    # g(V) = g_0 * 2^(2(V - tW)/K), so the excursion that walks g from
+                    # this basin's bar to the crossover is dV = (K/2)*log2(gstar/geq).
+                    # Sign says which way: a basin ABOVE the crossover is left by
+                    # LOOSENING, one below it by TIGHTENING. Both happen -- V is binomial
+                    # about tW -- so a basin is only absorbing relative to the other one,
+                    # and the barriers are what decide where the gate actually lives.
+                    dV = (K / 2.0) * np.log2(gstar / geq)
+                    way = "loosen" if dV < 0 else "tighten"
+                    margin = abs(1.0 - gstar / geq)
+                    one_sigma = 1.0 - 2.0 ** (-2.0 * sigma_V / K)
+                    print(f"    {pop:>8} t={t:4.2f}: bar 1/{1/geq:7.1f}  {way:>7} "
+                          f"{margin:5.1%} to escape  = {abs(dV)/sigma_V:4.2f} sigma  "
+                          f"(1 sigma moves g by {one_sigma:4.1%})")
+        print("  COMPARE THE TWO BARRIERS at the same t and k, not either alone. The gate")
+        print("  spends its time in the basin that is harder to leave, and an escape at")
+        print("  ~1 sigma or less is not a basin at all -- that excursion is routine. A")
+        print("  basin needing 2+ sigma to leave while the other needs well under 1 is")
+        print("  where the chain will sit whatever g_0 it started from.")
+        print("  Raising W does NOT buy quiet: sigma_V grows as sqrt(W) while (V - tW)")
+        print("  enters the exponent at fixed K, so the jitter gets WORSE; and K=64 was")
+        print("  rejected above for losing tightening range.")
 
     seq = load("state_series.npy")
     if seq is not None and seq.size:
@@ -677,6 +793,10 @@ def main():
     ap.add_argument("--draws", type=int, default=200000,
                     help="bootstrap attempts per (population, k)")
     ap.add_argument("--seed", type=int, default=5)
+    ap.add_argument("--gate-header", default="llmc/btmmoe.h",
+                    help="read W, K and the in-code t from here; empty to skip")
+    ap.add_argument("--window", type=int, default=0, help="override W")
+    ap.add_argument("--damp-bits", type=int, default=0, help="override K as a bit count")
     ap.add_argument("--minutes", default="",
                     help="per-strategy wall clock, e.g. honest=9.72,shortcut=2.59; "
                          "overrides the manifest")
