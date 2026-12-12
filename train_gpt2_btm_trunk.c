@@ -1621,18 +1621,18 @@ static void btm_factors_free(btm_factors* fx) {
 // router matrix, and a rotating subset of TRUNK_EXPERTS_PER_BLOCK experts per
 // layer chosen by the attempt seed (miner's free choice -- the record commits
 // values, not the selection procedure). Val batch = 64 tokens (B=1, T=64).
-//! Mean loss over the BTM_GATE_WINDOWS scored windows, summed in ordinal order and
+//! Mean loss over the BTM_GATE_K scored windows, summed in ordinal order and
 //! divided by k -- the same sequence of single-rounded f32 operations as the verifier's
 //! btmv_score, so the miner's advisory numbers are comparable to the ones that decide it.
 static float btmm_mean_loss(GPT2* model,
-                            int vin[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T],
-                            int vtar[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T]) {
+                            int vin[BTM_GATE_K][BTM_CORPUS_SCORE_T],
+                            int vtar[BTM_GATE_K][BTM_CORPUS_SCORE_T]) {
     float acc = 0.0f;
-    for (int w = 0; w < BTM_GATE_WINDOWS; w++) {
+    for (int w = 0; w < BTM_GATE_K; w++) {
         gpt2_forward(model, vin[w], vtar[w], 1, BTM_CORPUS_SCORE_T);
         acc += model->mean_loss;
     }
-    return acc / (float)BTM_GATE_WINDOWS;
+    return acc / (float)BTM_GATE_K;
 }
 
 int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
@@ -1948,10 +1948,10 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
     // derives the entry size from the declared depth byte.
     const int proof_depth_max = btmc_depth(BTM_CORPUS_N_LEAVES);
     const size_t proof_bytes_max = (size_t)BTM2_PROOF_FIXED_BYTES + (size_t)proof_depth_max * 32;
-    // BTM_GATE_WINDOWS proofs now, not one: the gate averages k windows, so the record
+    // BTM_GATE_K proofs now, not one: the gate averages k windows, so the record
     // carries a proof per window. ~1 KB each against a ~427 KB record.
     size_t rec_bytes = BTM2_HEADER_BYTES + delta_bytes
-                     + (size_t)BTM_GATE_WINDOWS * proof_bytes_max;
+                     + (size_t)BTM_GATE_K * proof_bytes_max;
     uchar* rec = (uchar*)mallocCheck(rec_bytes);
     // prev_head. An explicit block_hash wins (the dev path, for reproducing a specific
     // record); otherwise the chain's FIRST record chains from BTM_GENESIS_STATE_ID.
@@ -1965,7 +1965,7 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
     // the record looks well-formed and simply never validates.
     if (block_hash) memcpy(rec, block_hash, 32);
     else memcpy(rec, BTM_GENESIS_STATE_ID, 32);
-    uint16_t n_entries = (uint16_t)(n_mat + BTM_GATE_WINDOWS);  // + one proof per window
+    uint16_t n_entries = (uint16_t)(n_mat + BTM_GATE_K);  // + one proof per window
     memcpy(rec + 32, &n_entries, 2);
     uchar* e = rec + BTM2_HEADER_BYTES;
     // Where each entry landed, so the diagnostic below can re-apply the quantized delta
@@ -2045,10 +2045,10 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
 
     // Kept as the proofs are built: the miner scores the SAME windows a verifier will,
     // obtained the same way, so its advisory improvement is the gate's quantity.
-    int vin[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T];
-    int vtar[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T];
+    int vin[BTM_GATE_K][BTM_CORPUS_SCORE_T];
+    int vtar[BTM_GATE_K][BTM_CORPUS_SCORE_T];
     size_t proof_off = prefix_len;
-    for (int w = 0; w < BTM_GATE_WINDOWS; w++) {
+    for (int w = 0; w < BTM_GATE_K; w++) {
         uint64_t leaf_index = btmc_leaf_index(delta_hash, beacon, (uint32_t)w,
                                               BTM_CORPUS_N_LEAVES);
         uchar leaf[BTMC_LEAF_BYTES];
@@ -2073,7 +2073,7 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
         if (prc != 0) {
             printf("%s unusable (rc=%d); falling back to folding the level-0 array for "
                    "window %d of %d. Generate it with dev/btm_corpus_root.py --save-tree "
-                   "to avoid this.\n", treef, prc, w, BTM_GATE_WINDOWS);
+                   "to avoid this.\n", treef, prc, w, BTM_GATE_K);
             uint64_t nl = 0;
             uchar* leaves = btmcb_load_leaves("corpus_leaves.bin", &nl);
             if (!leaves || nl != BTM_CORPUS_N_LEAVES) {
@@ -2135,7 +2135,7 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
     // and would also put uninitialised bytes under the chained hash.
     rec_bytes = proof_off;
     printf("%d corpus proofs over %llu leaves; record %zu bytes\n",
-           BTM_GATE_WINDOWS, (unsigned long long)BTM_CORPUS_N_LEAVES, rec_bytes);
+           BTM_GATE_K, (unsigned long long)BTM_CORPUS_N_LEAVES, rec_bytes);
 
     uchar hash[32], hash2[32];
     sha256_hash(rec, rec_bytes, hash);
@@ -2150,7 +2150,7 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
     model.acts_memory = NULL;
     // The windows were captured as the proofs were built, above -- no dataloader, since
     // the verifier has no corpus to load one from.
-    for (int w = 0; w < BTM_GATE_WINDOWS; w++) {
+    for (int w = 0; w < BTM_GATE_K; w++) {
         printf("window %d inputs:", w);
         for (int j = 0; j < BTM_CORPUS_SCORE_T; j++) printf(" %d", vin[w][j]);
         printf("\n");
@@ -2224,7 +2224,7 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
 
     float val_loss = btmm_mean_loss(&model, vin, vtar);
     printf("attempt seed %u: val loss %f (mean of %d windows)\n",
-           attempt_seed, val_loss, BTM_GATE_WINDOWS);
+           attempt_seed, val_loss, BTM_GATE_K);
     printf("attempt seed %u: DIAG base %f  float-delta %f  quantized %f\n",
            attempt_seed, base_loss_local, unquant_loss, val_loss);
     printf("attempt seed %u: DIAG improvement float %+.8f  quantized %+.8f  "

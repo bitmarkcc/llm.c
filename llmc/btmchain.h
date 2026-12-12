@@ -166,7 +166,42 @@ module subtract them would widen the interface for nothing. Counting slot blocks
 two points is chain structure, which is the host's job by the same argument as block
 parsing.
 
-NOT YET AVAILABLE: the node does not register this import yet.
+THE REWARD MEDIAN, which the deposit above is a fraction of:
+
+    chain.reward_median(i32 window) -> i64
+
+The MEDIAN alpha*r payment, in satoshi, made by the slot's last `window` blocks that
+carried a VALID solution -- upper of the two middle values on an even count -- or 0 when
+none of them did. `window` is the algo's own (BTM_GATE_WINDOW), so the host is told the
+span rather than assuming one.
+
+WHY A MEASURED PRIZE AND NOT A CONSTANT. A deposit fixed in satoshi has to be sized
+against a reward that moves: Bitmark scales the subsidy per algo by hashrate and steps it
+down an emission ladder, and in the long run the reward is dominated by FEES, which are
+volatile per block and eventually all there is. A fixed amount then fails in both
+directions -- under the prize in a rich block, so forging pays; over it in a poor one, so
+an honest miner pays more than the record is worth. A fraction of a measured prize tracks
+every regime, which is what an immutable module needs.
+
+WHY THE HOST COMPUTES IT. Same boundary as block parsing: walking the slot's own blocks
+and taking a median is chain structure. A module doing it would need per-block rewards,
+which means parsing coinbases, which is exactly what a module immutable against a changing
+format must not do.
+
+WHY NOT THE CURRENT BLOCK'S REWARD, which the host also has by then (ResolveAlgoReward is
+handed subsidy and fees, and neither depends on alpha -- only the SPLIT does, so there is
+no circularity). Because the deposit is paid at COMMIT time, one or more blocks earlier,
+and the committer cannot know the revealing block's fees. A requirement they cannot compute
+is one they must overpay to satisfy or lose the deposit to. A trailing window is knowable
+when they commit, final, and slow-moving.
+
+Charged `window` I/O calls and zero bytes. One module call, but the host does one lookup
+per block in the window, so charging once would understate the work by 720x -- the same
+reason slot_block_solution_valid charges per probe rather than per walk. Budget: the
+verdict count already spends W calls, so a module doing both spends 2W of
+GAS_IO_CALLS_LIMIT (1440 of 5120 at W=720).
+
+NOT YET AVAILABLE: the node does not register either of these imports yet.
 */
 
 #ifdef BTM_ONCHAIN
@@ -209,6 +244,13 @@ __attribute__((import_module("chain"), import_name("commitment")))
 extern int chain_commitment(const void* hash, void* ptr, int cap);
 #endif
 
+#ifdef BTMCHAIN_STUB_COMMITMENT
+static long long chain_reward_median(int window) { (void)window; return 0; }
+#else
+__attribute__((import_module("chain"), import_name("reward_median")))
+extern long long chain_reward_median(int window);
+#endif
+
 typedef struct { int n; } btmchain;
 
 static inline int btmchain_open(btmchain* ch) {
@@ -232,6 +274,9 @@ static inline int btmchain_commitment_raw(const unsigned char hash[32],
                                           unsigned char* dst, size_t cap) {
     if (cap > (size_t)0x7fffffff) cap = 0x7fffffff;
     return chain_commitment(hash, dst, (int)cap);
+}
+static inline long long btmchain_reward_median(int window) {
+    return chain_reward_median(window);
 }
 
 #else  /* ---- native test backend: a local chain file stands in for the slot ---- */
@@ -381,6 +426,15 @@ static inline void btmchain_set_commitment(const unsigned char beacon[32],
     btmchain_inj_[45] = (unsigned char)(payout_len >> 8);
     if (payout_len) memcpy(btmchain_inj_ + BTMCHAIN_COMMITMENT_FIXED, payout, payout_len);
     btmchain_inj_size_ = (int)(BTMCHAIN_COMMITMENT_FIXED + payout_len);
+}
+
+static long long btmchain_inj_median_ = 0;
+
+static inline void btmchain_set_reward_median(long long v) { btmchain_inj_median_ = v; }
+
+static inline long long btmchain_reward_median(int window) {
+    (void)window;                    /* injected, so the span does not matter here */
+    return btmchain_inj_median_;
 }
 
 static inline int btmchain_commitment_raw(const unsigned char hash[32],

@@ -183,7 +183,7 @@ static inline void btmc_delta_hash(const unsigned char* deltas, size_t len,
     sha256_hash(h1, 32, out);
 }
 
-//! Which leaf scores a record, for window `ordinal` of BTM_GATE_WINDOWS:
+//! Which leaf scores a record, for window `ordinal` of BTM_GATE_K:
 //!
 //!     SHA256d(delta_hash || beacon || ordinal) mod n_leaves
 //!

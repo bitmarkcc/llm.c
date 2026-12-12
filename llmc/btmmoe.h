@@ -361,33 +361,60 @@ optimum for a forger (0.391% at 0.3x, 1.738% at 1.0x, 0% at 3x and 10x), so vari
 cannot be bought by scaling. Table rows below the 1/256,000 resolution floor are bootstrap
 combinatorics, not data.
 
-WHAT W=512, K=32, t=1/2 ACTUALLY GIVE:
+WHAT W=720, K=64, t=1/2 ACTUALLY GIVE:
 
-    loosening range (V -> 0)      2^-16 = 1/65,536
-    tightening range (V -> W)     2^16  = 65,536x
-    step per block                2^(2/32) = +4.4%
-    binomial jitter               sigma_V = sqrt(W*t*(1-t)) = 11.3 -> +63% / -39% in g
-    recovery, 10x too loose       32*log2(10)  = 106 blocks ~ 28 h
-    recovery, 100x too loose      32*log2(100) = 213 blocks ~ 2.4 days
+    window                        720 slot blocks = 8.0 days at 16 min
+    loosening range (V -> 0)      2^-11.25 = 1/2,435
+    tightening range (V -> W)     2^11.25  = 2,435x
+    step per block                2^(2/64) = +2.2%
+    binomial jitter               sigma_V = sqrt(W*t*(1-t)) = 13.4 -> +34% / -25% in g
+    recovery, 10x too loose       64*log2(10)  = 213 blocks ~ 2.4 days
+    recovery, 100x too loose      64*log2(100) = 425 blocks ~ 4.7 days
 
 Recovery derived rather than inherited: tightening by X needs (V - tW) to rise by
-(K/2)*log2(X) = 16*log2(X), and V is a WINDOWED count, so with every slot block carrying a
-valid solution it rises by (1 - t) = 0.5 per block -- hence 32*log2(X) blocks. The t=3/4
-figures this replaces (71 and 142 blocks) were "the K=64 ones halved, not re-derived
-independently", and they do not satisfy that relation at any t.
+(K/2)*log2(X), and V is a WINDOWED count, so with every slot block carrying a valid
+solution it rises by (1 - t) = 0.5 per block -- hence K*log2(X) blocks, independent of W.
+The t=3/4 figures these replace (71 and 142 blocks) were "the K=64 ones halved, not
+re-derived independently", and they satisfy that relation at no t.
 
-AND t=1/2 BUYS 256x MORE TIGHTENING RANGE, which is the constraint that forced K from 64
-to 32 in the first place. At t=3/4 the ranges were 1/16.8M loosening against only 256x
-tightening, because (V - tW) can only reach W/4 above target but 3W/4 below it. At t=1/2
-they are symmetric at 65,536 each. That reopens K=64 -- which would halve the jitter to
-+/-28% and so double every basin margin below -- at the price of cutting the loosening
-range to 1/256. NOT taken here: achievable improvement falls fast with depth (+1.50 at
-depth 1, +0.103 at depth 2), and a gate that cannot loosen far enough stalls the slot
-permanently, which is the one failure this loop exists to prevent. It is the first thing
-to revisit if
-the basin margins turn out to bind.
+WHY W AND K MOVED TOGETHER (2026-12-12), from W=512, K=32. At t=1/2 the structure is
 
-WHY K WENT 64 -> 32 (2026-12). At K=64 this had only 16x of TIGHTENING, and the comment
+    jitter ~ sqrt(W) / K          range exponent = W / K
+
+so at a FIXED range the jitter falls as 1/sqrt(W): W=180/K=16, W=360/K=32, W=720/K=64 and
+W=1440/K=128 all give 2,435x of travel, at +79%, +51%, +34% and +23% per sigma
+respectively. A bigger window with K scaled to match is strictly quieter for the same
+reach, and the noise is what every basin margin in the t paragraph above is measured
+against. This is that trade taken one step: half the jitter of W=720/K=32, and 150x more
+tightening range than the W=512/K=64 setup that FAILED and forced K down to 32.
+
+A SMALLER WINDOW IS WORSE ON BOTH AXES, which is not obvious. W=90 at K=32 caps travel at
+7x each way -- below the 16x that already failed -- and buying the range back at W=90
+needs K=8, which is +127% per sigma. Nor does a short window make the loop faster: the
+step is 2^(2/K) and recovery is K*log2(X) blocks, both independent of W. W caps total
+travel and sets the sampling noise; K sets the speed. What a short window genuinely does
+is turn over sooner, so the loop NOTICES a regime change earlier while still moving at the
+same rate once it has.
+
+THE COST OF K=64 IS SPEED: 213 blocks to walk back 10x rather than 106. Acceptable because
+loosening stays generously ranged at 2,435x, and a gate that is too easy still produces
+some useful work where a stalled one produces none.
+
+W ALSO SETS THE DEPOSIT MEDIAN'S SAMPLE COUNT (BTM_COMMIT_FEE_DIVISOR below). Only slot
+blocks carrying a valid solution contribute, so at t=1/2 roughly half the window: ~360
+samples at W=720, hence ~181 blocks of this slot needed to move the median. At W=90 it
+would be ~23, which gives back most of what choosing the median over the mean was for.
+
+AND W=720/K=64 IS THE QUIETEST CONFIGURATION REACHABLE, not merely a step along a line.
+The 1/sqrt(W) improvement needs K to scale with W, and K is capped at 64 by btmmoe_root2_
+(the #error below): W=1440 would want K=128, which does not exist without extending that
+table, and W=1440 at K=64 would halve the range to 49x while making the jitter worse. So
+anyone reading "a bigger window is strictly quieter" should read the cap with it.
+
+HISTORICAL, WHY K WENT 64 -> 32 IN 2026-12 AND BACK TO 64 A WEEK LATER. Retained because
+the first move was right on its own terms and the reversal is not a retraction: K=64
+failed on RANGE at W=512, and W=720 fixed the range. At K=64 this had only 16x of
+TIGHTENING, and the comment
 here flagged that as "the first constant to revisit if saturation is ever observed",
 noting that the measurements behind g_0 came from one CPU thread at ~45 tokens/s "where a
 GPU would be ~1000x faster". That stopped being hypothetical: the GPU trainer now sustains
@@ -420,13 +447,13 @@ btmmoe_gate_fraction above. W=512 probes cost 512 I/O calls and ZERO bytes, agai
 budget of 4096 that the rest of a record's verification uses 86 of. An earlier version of
 this note said the path was missing; it was not, and the note outlived the gap.
 */
-#define BTM_GATE_WINDOW 512        //!< W: slot blocks counted (~5.7 days at 16 min)
+#define BTM_GATE_WINDOW 720        //!< W: slot blocks counted (~8.0 days at 16 min)
 //! K, as a BIT COUNT because the exact-power loop in btmmoe_gate_fraction indexes
 //! btmmoe_root2_ by it: bit b of the fractional part contributes 2^(2^b / K), which is
 //! root2_[BITS-1-b]. Writing K as a literal and leaving that indexing hardcoded is how
 //! you get a gate that computes a different power than it documents -- it would compile,
 //! run, and silently retarget to the wrong bar.
-#define BTM_GATE_DAMP_BITS 5
+#define BTM_GATE_DAMP_BITS 6
 #define BTM_GATE_DAMP (1 << BTM_GATE_DAMP_BITS)  //!< K: one extra valid solution moves g by 2^(2/K)
 #if BTM_GATE_DAMP_BITS > 6
 #error "btmmoe_root2_ only holds 2^(1/2^(n+1)) for n = 0..5, so K cannot exceed 64"
@@ -436,9 +463,14 @@ this note said the path was missing; it was not, and the note outlived the gap.
 
 //! k: corpus windows the gate scores and averages. See the t paragraph above for why it
 //! is 2 and not 1 -- at k=1 a zero-work record is ~25 tries from acceptance and no value
-//! of t fixes it, because the forged spread exceeds the marginal miner's. Costs 103.6% of
-//! the pre-2026-12-11 GC_SIMD cap, which is why that table was raised 1.25x.
-#define BTM_GATE_WINDOWS 2
+//! of t fixes it, because the forged spread exceeds the marginal miner's. Measured at 2:
+//! 82.59% of GC_SIMD after that table was raised 1.25x, and k=3 would not fit.
+//!
+//! NOT "BTM_GATE_WINDOWS". That name differed from BTM_GATE_WINDOW -- W, the 720 SLOT
+//! BLOCKS the retarget counts verdicts over -- by one letter, for two values with nothing
+//! in common. In a header whose history is largely figures being misread, that is a trap
+//! rather than a terseness.
+#define BTM_GATE_K 2
 
 //! N: how many slot blocks a commitment stays usable for, counted as
 //! chain.commitment's slot_depth (1 = none intervened). THE DEPOSIT IS WORTHLESS WITHOUT
@@ -451,20 +483,46 @@ this note said the path was missing; it was not, and the note outlived the gap.
 //! more in the inclusion incentive (doc sec 4.2).
 #define BTM_COMMIT_EXPIRY_BLOCKS 1
 
-//! The deposit: the minimum fee, in satoshi, the commitment transaction must have paid,
-//! per commitment it carried.
+//! The deposit, as a DIVISOR of the slot's recent dynamic payments rather than an amount.
 //!
-//! CONSENSUS and PLACEHOLDER -- must be pinned before this ships, like BTM_GATE_NBITS_0.
-//! The sizing rule, from the measured forged pass rate at k=2, t=1/2 (p_f = 6.33e-3, so
-//! 158 attempts per forgery): set it to alpha*r/158 and forging exactly breaks even, while
-//! an honest miner pays it on each of the 1/t = 2 attempts an accepted record takes, i.e.
-//! 1.27% of the dynamic share. A fixed satoshi amount rather than a fraction because
-//! alpha*r is not knowable when the commitment is published -- it depends on the revealing
-//! block's fees -- and because an immutable module cannot read a parameter that moves. If
-//! the coin's value shifts far enough to matter, that is a new module version and a vote.
-#ifndef BTM_COMMIT_MIN_FEE
-#define BTM_COMMIT_MIN_FEE 0
-#endif
+//! The required fee is `median(alpha*r over the last W slot blocks that carried a valid
+//! solution) / BTM_COMMIT_FEE_DIVISOR`, read through chain.reward_median. 158 is the
+//! measured number of attempts a forged record needs per acceptance at k=2, t=1/2
+//! (p_forged = 6.33e-3), so a forger's forfeited attempts cost about one dynamic share
+//! and an honest miner pays it on each of the 1/t = 2 attempts an accepted record takes
+//! -- 1.27% of what they are competing for.
+//!
+//! A FRACTION, NOT A CONSTANT, and that is the whole point. A satoshi amount would have to
+//! be sized against a prize that moves: Bitmark's subsidy is scaled per algo by hashrate
+//! (2.51..3.79 BTM across slots at height 2,512,141) and steps down an emission ladder
+//! every ~394,000 blocks, and in the long run the reward is dominated by FEES, which are
+//! volatile per block and eventually all there is. A fixed deposit fails in both
+//! directions there: below the prize in a rich block, so forging pays; above it in a poor
+//! one, so an honest miner pays more than the record is worth and the slot stalls. A
+//! fraction of a measured prize tracks every regime with nothing to re-pin, which matters
+//! for a module that is immutable once voted in.
+//!
+//! WHY THE MEDIAN AND NOT THE MEAN. alpha*r is partly attacker-controlled: a slot's own
+//! miner can inflate r on their own block by paying themselves a large fee, which costs
+//! them nothing because they collect it. The mean is linear in every sample, so ONE such
+//! block moves it by alpha*F/W -- a 1000 BTM self-paid fee raises a 1.9 BTM mean by 37%
+//! from a single block. That is a griefing vector: it raises everyone's deposit and
+//! prices honest miners out. Moving the median needs more than half the window's accepted
+//! records, ~181 blocks of this slot, which is days of majority slot hashrate. The median
+//! is also steadier when a slot has only a handful of accepted records in the window.
+//!
+//! EVEN COUNTS TAKE THE UPPER of the two middle values. Not their mean: that reintroduces
+//! a division and a rounding rule to get wrong. Upper rather than lower on the same
+//! asymmetry as everything else here -- under-pricing lets a forgery through, which folds
+//! a harmful delta into the state permanently, where over-pricing costs honest miners a
+//! fraction of a percent.
+//!
+//! ZERO IS A VALID ANSWER and must stay one. A slot with no accepted record in the whole
+//! window has no median, so the requirement is zero and attempts are free. That is
+//! deliberate: a stalled slot is the one failure this whole control loop exists to
+//! prevent, and a deposit that kept rising as the slot died would price the gate out of
+//! its own recovery.
+#define BTM_COMMIT_FEE_DIVISOR 158
 
 //! 2^(1/2^(n+1)) for n = 0..5, enough to build any 2^(f/64) for integer f.
 static const double btmmoe_root2_[6] = {

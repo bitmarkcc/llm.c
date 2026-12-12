@@ -1610,8 +1610,8 @@ void gpt2_build_from_chain_trunk(GPT2 *model, uchar* cp, size_t cp_bytes, size_t
 //! rule that decides whether a record is a solution.
 static int btmv_proof_window(const uchar* rec, size_t rec_len, const uchar prev_head[32],
                              const uchar* payout, uint32_t payout_len,
-                             int vin[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T],
-                             int vtar[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T]) {
+                             int vin[BTM_GATE_K][BTM_CORPUS_SCORE_T],
+                             int vtar[BTM_GATE_K][BTM_CORPUS_SCORE_T]) {
     if (rec_len < BTM2_HEADER_BYTES) {
         BTMLOG("no valid solution: record is shorter than its own header\n");
         return 1;
@@ -1641,14 +1641,14 @@ static int btmv_proof_window(const uchar* rec, size_t rec_len, const uchar prev_
     // carries the window it was scored on plus a Merkle path to the root this module
     // commits to; everything checked here arrives in the record, so verification needs no
     // data availability at all (llmc/btmcorpus.h).
-    const unsigned char* proofs[BTM_GATE_WINDOWS];
+    const unsigned char* proofs[BTM_GATE_K];
     size_t delta_len = 0;
     {
         uint16_t n_ent;
         memcpy(&n_ent, rec + 32, 2);
-        if (n_ent < BTM_GATE_WINDOWS + 1) {
+        if (n_ent < BTM_GATE_K + 1) {
             BTMLOG("no valid solution: %u entries cannot hold %d proofs and a delta\n",
-                   n_ent, BTM_GATE_WINDOWS);
+                   n_ent, BTM_GATE_K);
             btm_free(preimage);
             return 1;
         }
@@ -1661,23 +1661,23 @@ static int btmv_proof_window(const uchar* rec, size_t rec_len, const uchar prev_
                 btm_free(preimage);
                 return 1;
             }
-            // The proofs are the LAST BTM_GATE_WINDOWS entries, in window order, and
+            // The proofs are the LAST BTM_GATE_K entries, in window order, and
             // nothing else may be. The window no longer depends on the proofs -- it comes
             // from the beacon -- so this is not the anti-circularity rule it used to be.
             // It is now what makes "the delta entries" a canonical contiguous byte range,
             // which is what btmc_delta_hash is taken over and therefore what the on-chain
             // commitment is a commitment TO. A proof in the middle would move those bytes
             // and the lookup would miss.
-            const int want_proof = (i >= (uint16_t)(n_ent - BTM_GATE_WINDOWS));
+            const int want_proof = (i >= (uint16_t)(n_ent - BTM_GATE_K));
             const int is_proof = (e[2] == BTM2_DELTA_CORPUS_PROOF);
             if (want_proof != is_proof) {
                 BTMLOG("no valid solution: entry %u of %u is %sa corpus proof and the "
                        "last %d entries must be exactly the proofs\n",
-                       i, n_ent, is_proof ? "" : "not ", BTM_GATE_WINDOWS);
+                       i, n_ent, is_proof ? "" : "not ", BTM_GATE_K);
                 btm_free(preimage);
                 return 1;
             }
-            if (is_proof) proofs[i - (n_ent - BTM_GATE_WINDOWS)] = e;
+            if (is_proof) proofs[i - (n_ent - BTM_GATE_K)] = e;
             else delta_len += esz;
             e += esz;
             left -= esz;
@@ -1720,10 +1720,24 @@ static int btmv_proof_window(const uchar* rec, size_t rec_len, const uchar prev_
                    payout_len, c.payout_len);
             return 1;
         }
-        // 2. THE DEPOSIT. Every attempt forfeits it, so a forger pays per draw.
-        if (c.fee < (unsigned long long)BTM_COMMIT_MIN_FEE) {
-            BTMLOG("no valid solution: commitment paid %llu, needs %llu\n",
-                   c.fee, (unsigned long long)BTM_COMMIT_MIN_FEE);
+        // 2. THE DEPOSIT, as a fraction of the slot's recent dynamic payments rather
+        //    than a fixed amount -- the prize moves with the subsidy's per-algo hashrate
+        //    scaling, the emission ladder, and eventually with fees alone, and an
+        //    immutable module cannot re-pin a constant (llmc/btmmoe.h).
+        //
+        //    A median of 0 means the slot has had no accepted record in the whole window,
+        //    so the requirement is 0 and attempts are free. Deliberate: a stalled slot is
+        //    the failure this control loop exists to prevent, and a deposit that kept
+        //    rising as the slot died would price the gate out of its own recovery.
+        long long med = btmchain_reward_median(BTM_GATE_WINDOW);
+        if (med < 0) {
+            BTMLOG("no valid solution: cannot read the slot's reward median (%lld)\n", med);
+            return 1;
+        }
+        const unsigned long long need = (unsigned long long)med / BTM_COMMIT_FEE_DIVISOR;
+        if (c.fee < need) {
+            BTMLOG("no valid solution: commitment paid %llu, needs %llu "
+                   "(median %lld / %d)\n", c.fee, need, med, BTM_COMMIT_FEE_DIVISOR);
             return 1;
         }
         // 3. EXPIRY. Without it the deposit buys nothing: a forged delta is re-scored
@@ -1745,7 +1759,7 @@ static int btmv_proof_window(const uchar* rec, size_t rec_len, const uchar prev_
         return 1;
     }
 
-    for (int w = 0; w < BTM_GATE_WINDOWS; w++) {
+    for (int w = 0; w < BTM_GATE_K; w++) {
         const unsigned char* proof = proofs[w];
         uint64_t claimed = 0;
         for (int i = 7; i >= 0; i--) claimed = (claimed << 8) | proof[4 + i];
@@ -1806,7 +1820,7 @@ static int btmv_proof_window(const uchar* rec, size_t rec_len, const uchar prev_
 }
 
 //! Score `rec` against the base state already held in `model`: a forward on each of the
-//! BTM_GATE_WINDOWS windows, the record applied, a second forward on each of the SAME
+//! BTM_GATE_K windows, the record applied, a second forward on each of the SAME
 //! windows, then the gate on the MEANS.
 //! Returns 0 if the record is a valid solution, 1 if it is not. `*pbase` and `*pval` are
 //! written before the gate runs, so a rejected record still yields its numbers.
@@ -1821,17 +1835,17 @@ static int btmv_proof_window(const uchar* rec, size_t rec_len, const uchar prev_
 //! sequence of single-rounded f32 operations and every verifier that agrees on the
 //! individual losses agrees on the mean. k=2 makes the division exact.
 static int btmv_score(GPT2* model, const uchar* rec, size_t rec_len,
-                      const int vin[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T],
-                      const int vtar[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T],
+                      const int vin[BTM_GATE_K][BTM_CORPUS_SCORE_T],
+                      const int vtar[BTM_GATE_K][BTM_CORPUS_SCORE_T],
                       uint32_t nbits, float gate_g, float* pbase, float* pval) {
     float base_loss = 0.0f;
-    for (int w = 0; w < BTM_GATE_WINDOWS; w++) {
+    for (int w = 0; w < BTM_GATE_K; w++) {
         gpt2_forward(model, (int*)vin[w], (int*)vtar[w], 1, BTM_CORPUS_SCORE_T);
         BTMLOG("base loss window %d %f\n", w, model->mean_loss);
         base_loss += model->mean_loss;
     }
-    base_loss /= (float)BTM_GATE_WINDOWS;
-    BTMLOG("base loss %f (mean of %d windows)\n", base_loss, BTM_GATE_WINDOWS);
+    base_loss /= (float)BTM_GATE_K;
+    BTMLOG("base loss %f (mean of %d windows)\n", base_loss, BTM_GATE_K);
 
     {
         size_t moe_offsets[BTMMOE_NUM_TENSORS];
@@ -1866,13 +1880,13 @@ static int btmv_score(GPT2* model, const uchar* rec, size_t rec_len,
     // from a FLOP count; the measurement came out 2.615e9 for base plus delta together,
     // and the geometry it described had already been replaced.
     float val_loss = 0.0f;
-    for (int w = 0; w < BTM_GATE_WINDOWS; w++) {
+    for (int w = 0; w < BTM_GATE_K; w++) {
         gpt2_forward(model, (int*)vin[w], (int*)vtar[w], 1, BTM_CORPUS_SCORE_T);
         BTMLOG("val loss window %d %f\n", w, model->mean_loss);
         val_loss += model->mean_loss;
     }
-    val_loss /= (float)BTM_GATE_WINDOWS;
-    BTMLOG("val loss %f (mean of %d windows)\n", val_loss, BTM_GATE_WINDOWS);
+    val_loss /= (float)BTM_GATE_K;
+    BTMLOG("val loss %f (mean of %d windows)\n", val_loss, BTM_GATE_K);
     uint32_t loss_bits;
     memcpy(&loss_bits, &val_loss, 4);
     BTMLOG("val loss bits = %08x\n", loss_bits);
@@ -1956,7 +1970,7 @@ int gpt2_eval_trunk(float* ploss, float* pbase_loss, uchar* block_hash,
     // passes by construction. The CODE PATH is identical to the on-chain one -- payout,
     // deposit and expiry are all checked -- but the DATA is local, so this path cannot
     // test the commitment rule itself: earliest-wins and strictly-below live in the node.
-    int vin[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T], vtar[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T];
+    int vin[BTM_GATE_K][BTM_CORPUS_SCORE_T], vtar[BTM_GATE_K][BTM_CORPUS_SCORE_T];
     if (btmv_proof_window(cp + last_off, last_size, prev_head,
                           btmv_harness_payout, btmv_harness_payout_len,
                           vin, vtar) != 0) return 1;
@@ -2030,14 +2044,22 @@ int main(int argc, char** argv) {
         }
         uchar beacon[32];
         btmc_dev_beacon(beacon);
-        btmchain_set_commitment(beacon, (unsigned long long)BTM_COMMIT_MIN_FEE, 1,
+        // A median the harness also injects, and a fee that satisfies the fraction of it
+        // exactly -- so the native path exercises the real comparison rather than
+        // skipping past a zero. BTM_REWARD_MEDIAN overrides it.
+        long long med = 0;
+        const char* mh = getenv("BTM_REWARD_MEDIAN");
+        if (mh) med = atoll(mh);
+        btmchain_set_reward_median(med);
+        btmchain_set_commitment(beacon,
+                                (unsigned long long)(med / BTM_COMMIT_FEE_DIVISOR), 1,
                                 harness_payout, plen);
         btmv_harness_payout = harness_payout;
         btmv_harness_payout_len = plen;
         BTMLOG("injected commitment: beacon");
         for (int i = 0; i < 32; i++) BTMLOG(" %02x", beacon[i]);
-        BTMLOG(", fee %llu, depth 1, payout %u bytes\n",
-               (unsigned long long)BTM_COMMIT_MIN_FEE, plen);
+        BTMLOG(", fee %llu, depth 1, payout %u bytes, reward median %lld\n",
+               (unsigned long long)(med / BTM_COMMIT_FEE_DIVISOR), plen, med);
     }
 
     const char* cpfname = "btm-cp-trunk.bin";
@@ -2318,7 +2340,7 @@ int verify(const unsigned char* anchor_hash,
     // The payout IS read now, through btmv_proof_window's commitment check -- it is no
     // longer (void)payout. That is the binding seed hashing was supposed to provide and
     // cannot for this algo, since a trained weight delta is not an answer to a challenge.
-    int vin[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T], vtar[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T];
+    int vin[BTM_GATE_K][BTM_CORPUS_SCORE_T], vtar[BTM_GATE_K][BTM_CORPUS_SCORE_T];
     if (btmv_proof_window(nonce, nonce_len, prev_head, payout, payout_len, vin, vtar) != 0) {
         return 1;
     }
