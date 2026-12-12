@@ -162,22 +162,66 @@ static inline int btmc_fold(uint64_t index, uint64_t n_leaves,
     return 0;
 }
 
-//! Which leaf scores a record: SHA256d over the record's chaining preimage, truncated
-//! just past its DELTA entries.
+//! The value a record COMMITS to: SHA256d over its delta entries and nothing else.
 //!
-//! `preimage` is the record with its first 32 bytes replaced by the previous record's
-//! head (or the anchor block hash / the 0xff genesis sentinel) -- exactly the buffer the
-//! record's own head is computed over. `prefix_len` is 34 + the total size of the delta
-//! entries, i.e. everything up to but not including the proof entry.
+//! This is the lookup key for chain.commitment (llmc/btmchain.h) and the first half of
+//! every window's preimage below. `deltas` points at the first delta entry and `len` is
+//! their total size -- the contiguous range before the proof entries, which is why the
+//! proofs must still come LAST even though the window no longer depends on them.
 //!
-//! Taking a PREFIX is what makes this allocation-free, which matters because the verifier
-//! is freestanding wasm with no malloc. It also pins a canonical ordering: the proof
-//! entry must come LAST, after every delta entry, so that the bytes the index depends on
-//! are contiguous and the index cannot depend on the proof that depends on it.
-static inline uint64_t btmc_leaf_index(const unsigned char* preimage, size_t prefix_len,
-                                       uint64_t n_leaves) {
-    unsigned char h1[32], h2[32];
-    sha256_hash(preimage, prefix_len, h1);
+//! IT MUST NOT INCLUDE prev_head, and the superseded version's preimage did. The whole
+//! point of a commitment is that it is published BEFORE the record is revealed, and
+//! prev_head moves in between: a reveal in the next slot block chains over the head of
+//! whatever record that slot block accepted, which is not the head the committer saw. A
+//! key containing prev_head would therefore fail to match at reveal time in exactly the
+//! normal case. The record's own head still chains over prev_head; that is a separate
+//! value and unaffected.
+static inline void btmc_delta_hash(const unsigned char* deltas, size_t len,
+                                   unsigned char out[32]) {
+    unsigned char h1[32];
+    sha256_hash(deltas, len, h1);
+    sha256_hash(h1, 32, out);
+}
+
+//! Which leaf scores a record, for window `ordinal` of BTM_GATE_WINDOWS:
+//!
+//!     SHA256d(delta_hash || beacon || ordinal) mod n_leaves
+//!
+//! THE BEACON IS WHAT MAKES THIS UNGRINDABLE, and it is the whole reason this function
+//! changed. The superseded version hashed the record's own delta bytes, which the miner
+//! controls: perturb a low-order factor bit, recompute the index, re-score. Testing a
+//! candidate costs an apply plus two 64-token forwards -- milliseconds -- so a forged
+//! record re-rolled its window ~250 times in seconds of GPU time against hours for an
+//! honest record. Committing the deltas first stopped a miner TARGETING a window it
+//! already knew; it did nothing about grinding for a lucky one.
+//!
+//! The beacon is the hash of the block that confirmed the commitment (chain.commitment).
+//! It cannot be known when the deltas are chosen, because it covers the commitment
+//! itself; which commitment counts is pinned by earliest-wins, so republishing the same
+//! hash under a nicer block buys nothing; and the only party who can redraw it is that
+//! block's miner, by discarding a block they already found. What remains is priced rather
+//! than free: a forger must publish a separate committed variant per draw, and each
+//! carries BTM_COMMIT_MIN_FEE.
+//!
+//! WHY delta_hash IS IN THE PREIMAGE AT ALL, since the commitment lookup already binds the
+//! deltas: so that two records committed in the SAME block get different windows. Sharing
+//! them would couple every such record to one draw -- an anomalous window would reject a
+//! whole block's honest records together, and a lucky one would admit a whole block's
+//! forgeries together. Per-record windows decorrelate that.
+//!
+//! `ordinal` is domain separation, so window 0 and window 1 differ and k can grow without
+//! reusing an earlier k's indices. The two leaves are NOT required to be distinct: a
+//! collision has probability ~6e-9 at this corpus size, and if it happens the record
+//! carries the same proof twice and the average is that one window's improvement, which is
+//! deterministic on every node and so needs no rule.
+static inline uint64_t btmc_leaf_index(const unsigned char delta_hash[32],
+                                       const unsigned char beacon[32],
+                                       uint32_t ordinal, uint64_t n_leaves) {
+    unsigned char buf[68], h1[32], h2[32];
+    memcpy(buf, delta_hash, 32);
+    memcpy(buf + 32, beacon, 32);
+    for (int i = 0; i < 4; i++) buf[64 + i] = (unsigned char)(ordinal >> (8 * i));
+    sha256_hash(buf, sizeof buf, h1);
     sha256_hash(h1, 32, h2);
     // Little-endian u64 from the first 8 bytes, matching how the rest of this format
     // reads integers out of hashes.
@@ -185,5 +229,47 @@ static inline uint64_t btmc_leaf_index(const unsigned char* preimage, size_t pre
     for (int i = 7; i >= 0; i--) v = (v << 8) | h2[i];
     return n_leaves ? (v % n_leaves) : 0;
 }
+
+#ifndef BTM_ONCHAIN
+#include <stdlib.h>
+//! DEV ONLY: the beacon the native miner and the native harness agree on.
+//!
+//! ON CHAIN NOBODY CHOOSES THE BEACON -- it is the hash of the block that confirmed the
+//! record's commitment, returned by chain.commitment, and that is the entire reason the
+//! scoring window cannot be ground. The native tools have no commitment store, so they
+//! need some agreed 32 bytes to stand in; BTM_BEACON (64 hex digits) sets it and the
+//! sentinel below is the default. Both sides read THIS function, so they cannot disagree
+//! about it -- a mismatch would show up as a record the harness rejects for naming the
+//! wrong leaf, which is a confusing way to learn about a typo in an env var.
+static inline void btmc_dev_beacon(unsigned char out[32]) {
+    const char* hx = getenv("BTM_BEACON");
+    if (hx) {
+        size_t n = 0;
+        while (n < 64 && hx[n]) n++;
+        if (n == 64) {
+            for (int i = 0; i < 32; i++) {
+                unsigned v = 0;
+                for (int j = 0; j < 2; j++) {
+                    char c = hx[2 * i + j];
+                    unsigned d = (c >= '0' && c <= '9') ? (unsigned)(c - '0')
+                               : (c >= 'a' && c <= 'f') ? (unsigned)(c - 'a' + 10)
+                               : (c >= 'A' && c <= 'F') ? (unsigned)(c - 'A' + 10) : 16u;
+                    if (d > 15) { n = 0; break; }
+                    v = (v << 4) | d;
+                }
+                if (n == 0) break;
+                out[i] = (unsigned char)v;
+            }
+            if (n == 64) return;
+        }
+    }
+    /* "dev beacon", padded -- recognisable in a hex dump as not a real block hash. */
+    static const unsigned char sentinel[32] = {
+        0xde, 0x76, 0xbe, 0xac, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    };
+    memcpy(out, sentinel, 32);
+}
+#endif /* !BTM_ONCHAIN */
 
 #endif // BTMCORPUS_H

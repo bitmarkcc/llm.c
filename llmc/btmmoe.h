@@ -257,23 +257,135 @@ below the honest distribution also destroys what the gate is for: at g -> 0 an 1
 to the floor, and the only thing left is `improvement > 0`, which we measured records
 passing at +0.0096.
 
-WHY t = 3/4 RATHER THAN 1/2. A failed record is not like a failed hash: it throws away
-real training, so wasted attempts have a cost that hash PoW does not pay. t trades that
-against discrimination -- at the median (t=1/2) the shortcut needs a 3.3 sigma window draw
-and honest work wins ~245x per minute; at the 25th percentile (t=3/4) it needs 2.2 sigma
-for ~12x, with three quarters of attempts landing instead of half.
+WHY t = 1/2 AND k = 2, TOGETHER. Neither is worth having alone: k=2 without a lower t
+leaves the bar barely filtering, and t=1/2 without k=2 leaves a forged record 25 tries
+from acceptance. Together they are the cheapest point that is safe in BOTH equilibria
+below. k=2 costs 103.6% of the current GC_SIMD, so the gas table is raised uniformly by
+1.25x -- read as the per-block time slice going 0.5 s -> 0.625 s, which keeps every class
+derived from one number and leaves ~20% headroom. Re-derived 2026-12-10 by
+dev/btm_gate_measure.py against state tip bf528dd8 (base loss 6.0898), from 5
+INDEPENDENTLY TRAINED records per strategy x 256 reserved windows, plus 1000 forged
+variants = 256,000 tail draws:
 
-WHAT W=512, K=32, t=3/4 ACTUALLY GIVE:
+                   mean    within-sd  between-sd  pass@1/128   wall clock
+    honest  (2000) +0.0979   0.0861     0.0143      72.3%       9.72 min
+    shortcut (480) +0.0313   0.0554     0.0042      35.0%       2.59 min
+    forged          -0.0742  0.0652     0.0183       1.658%     -
 
-    loosening range (V -> 0)      2^-24 = 1/16.8M
-    tightening range (V -> W)     2^8   = 256x
+THE OLD ARGUMENT INVERTED. It said a failed record is not like a failed hash -- it throws
+away real training, so wasted attempts have a cost hash PoW does not pay -- and traded
+that against discrimination, measured as accepted records per MINUTE: 12x for honest work
+at t=3/4, 245x at t=1/2, so 3/4 was ample. On the current numbers the shortcut yields
+0.1353 records/min against full effort's 0.0744: it WINS by 1.82x. Two causes, same
+direction. Improvement went superlinear -> sublinear in steps (3.13x the improvement for
+3.76x the compute, 83% of linear; the 4.17x from scaling by steps was wrong, a cheap
+record's fixed startup cost is real). And the honest record's within-window sd/mean rose
+0.69 -> 0.89, which drops the t-percentile bar further below its mean and hands that gap
+to cheaper work. The old figures came from a base loss of 8.6 and a record worth +0.226.
+
+BETWEEN-RECORD sd IS 6x SMALLER THAN WITHIN-WINDOW sd (0.0143 vs 0.0861). The gate is
+overwhelmingly measuring WHICH WINDOW IT DREW, not which record it was handed. That is the
+noise floor stated properly for the first time: the superseded figures had only the
+between-record term (4..5 records, one window each) and --gate-stats only the
+within-window one (one record, 256 windows). Neither had the joint, and t depends on both.
+
+AT k = 1, t = 3/4 IS NOT MERELY LOOSE BUT DEGENERATE. Holding a shortcut population at 75%
+acceptance requires the 25th percentile of its improvement, which at k=1 is NEGATIVE: the
+gate would have to accept records that make the model WORSE. The target can never exceed
+the fraction of attempts that help at all.
+
+k = 2 REPAIRS THAT, AND t = 3/4 IS STILL REJECTED. Averaging two windows shrinks the
+shortcut's spread by sqrt(2), which pulls its 25th percentile positive: the bar comes out
+at 1/914 of base loss, +0.0067 nats. Not degenerate, but barely filtering -- it accepts
+records whose measured improvement is near zero -- and the deposit it implies costs an
+honest miner 3.92% of alpha*r per accepted record against 1.27% at t=1/2. Note the usual
+argument for the looser target does NOT apply in reverse: a tighter bar does not buy
+better records here, because with within-window sd 6x the between-record sd it selects on
+the WINDOW DRAW far more than on record quality. t=3/4's only real advantage is 13.0 GPU
+minutes per accepted record against 19.4, and that buys nothing for the chain.
+
+AND THE SYSTEM IS BISTABLE, WITH ONE ABSORBING BASIN. The bar settles at the t-percentile
+of whatever the population does, so each strategy can sustain its own basin. Measured: the
+honest basin exists only for t <= 1/2 (at t=0.6 the shortcut wins 1.15x at the honest
+bar); the SHORTCUT basin is self-sustaining at every t and every k tried, down to 1.07x at
+k=4, t=1/4. So there is no path back -- once the population goes cheap the bar follows it
+and the incentive to return never appears.
+
+Which kills the obvious idea of choosing the basin with g_0. The crossover bar at k=1 is
+about 1/74, and the honest equilibrium at t=1/2 is 1/64.3: a 13% margin in g. Against it,
+this controller's OWN binomial jitter at t=1/2 is sigma_V = sqrt(W/4) = 11.3, and d(log2
+g) = (2/K)*sigma_V = 0.71, i.e. a 1 sigma LOOSENING of 39%.
+
+    k        honest-basin margin in g    escapes at
+    1                 13%                   0.3 sigma
+    2                 28%                   0.8 sigma
+    4                >=52%                  1.8 sigma
+
+Every setting escapes on an ordinary excursion, and the migration is one-way. Starting in
+the honest basin only delays it, so the design has to be safe in the SHORTCUT basin. Nor
+is the jitter cheaply reduced: raising W grows the absolute deviation in (V - tW) while K
+is fixed, making it worse, and K=64 was already rejected above for losing tightening
+range.
+
+WHAT A FORGER COSTS IN THAT BASIN -- random factors at honest magnitude, no training, with
+each attempt requiring its own committed deposit:
+
+    k=1    best 41:1 at t=1/4      deposit a*r/122      honest pays 2.46% per record
+    k=2         157:1 at t=1/2     deposit a*r/157      honest pays 0.64%
+    k=4       3,845:1 at t=1/2     deposit a*r/3845     honest pays 0.03%
+
+k=1 cannot be rescued by t: its whole range is 22:1 to 41:1. The reason is an inversion in
+the sds -- the forged sd (0.0652) now EXCEEDS the shortcut's (0.0554), where on the old
+figures it was half of it. Raising the bar therefore pushes the forger into his tail no
+faster than it pushes the marginal miner into hers, so t buys a factor of 2 across its
+entire range while k buys 6..25x per doubling: k shrinks both sds by sqrt(k) while the
+mean gap (-0.0742 against +0.0313) stays put.
+
+THE PRICE OF t = 1/2: 19.4 GPU minutes per accepted record against 13.4 at 3/4, i.e. 45%
+more training discarded. Do NOT also claim better records from the higher bar -- with
+within-window sd 6x the between-record sd, raising the bar selects on the WINDOW DRAW far
+more than on model quality, which is the grinding problem wearing a different hat.
+
+THE TAIL IS THINNER THAN GAUSSIAN, 0.82x at z=1 falling to 0.25x at z=3..4, so normal-tail
+extrapolation here is CONSERVATIVE. The "1.6x fatter than Gaussian" this file used to
+report was one window out of 256, which is what a Poisson interval on a single event looks
+like. The forged pass rate still quadrupled, 0.40% -> 1.658%, and not from tail shape: the
+forged distribution is 2.2x WIDER than it was (sd 0.030 -> 0.0652). No argument about
+tails would have caught that.
+
+HONEST LIMITS. 5 records per strategy, so between-record sd has 4 degrees of freedom.
+Records-per-minute assumes blocks are UNCONTESTED; only one record lands per slot block,
+and with rival miners the game is best-attempt-wins, which favours full effort -- the
+bistability verdict rests on that assumption. The magnitude sweep confirms 1.0x is a sharp
+optimum for a forger (0.391% at 0.3x, 1.738% at 1.0x, 0% at 3x and 10x), so variance
+cannot be bought by scaling. Table rows below the 1/256,000 resolution floor are bootstrap
+combinatorics, not data.
+
+WHAT W=512, K=32, t=1/2 ACTUALLY GIVE:
+
+    loosening range (V -> 0)      2^-16 = 1/65,536
+    tightening range (V -> W)     2^16  = 65,536x
     step per block                2^(2/32) = +4.4%
-    binomial jitter               sigma_V = sqrt(W*t*(1-t)) = 9.8 -> +/-53% in g
-    recovery, 10x looser          ~71 blocks ~ 19 h
-    recovery, 100x looser         ~142 blocks ~ 1.6 days
+    binomial jitter               sigma_V = sqrt(W*t*(1-t)) = 11.3 -> +63% / -39% in g
+    recovery, 10x too loose       32*log2(10)  = 106 blocks ~ 28 h
+    recovery, 100x too loose      32*log2(100) = 213 blocks ~ 2.4 days
 
-(The two recovery figures are the K=64 ones halved, which is what halving K does to the
-step; they were not re-derived independently.)
+Recovery derived rather than inherited: tightening by X needs (V - tW) to rise by
+(K/2)*log2(X) = 16*log2(X), and V is a WINDOWED count, so with every slot block carrying a
+valid solution it rises by (1 - t) = 0.5 per block -- hence 32*log2(X) blocks. The t=3/4
+figures this replaces (71 and 142 blocks) were "the K=64 ones halved, not re-derived
+independently", and they do not satisfy that relation at any t.
+
+AND t=1/2 BUYS 256x MORE TIGHTENING RANGE, which is the constraint that forced K from 64
+to 32 in the first place. At t=3/4 the ranges were 1/16.8M loosening against only 256x
+tightening, because (V - tW) can only reach W/4 above target but 3W/4 below it. At t=1/2
+they are symmetric at 65,536 each. That reopens K=64 -- which would halve the jitter to
++/-28% and so double every basin margin below -- at the price of cutting the loosening
+range to 1/256. NOT taken here: achievable improvement falls fast with depth (+1.50 at
+depth 1, +0.103 at depth 2), and a gate that cannot loosen far enough stalls the slot
+permanently, which is the one failure this loop exists to prevent. It is the first thing
+to revisit if
+the basin margins turn out to bind.
 
 WHY K WENT 64 -> 32 (2026-12). At K=64 this had only 16x of TIGHTENING, and the comment
 here flagged that as "the first constant to revisit if saturation is ever observed",
@@ -319,8 +431,40 @@ this note said the path was missing; it was not, and the note outlived the gap.
 #if BTM_GATE_DAMP_BITS > 6
 #error "btmmoe_root2_ only holds 2^(1/2^(n+1)) for n = 0..5, so K cannot exceed 64"
 #endif
-#define BTM_GATE_TARGET_NUM 3      //!< t = NUM/DEN of the window expected to be valid
-#define BTM_GATE_TARGET_DEN 4
+#define BTM_GATE_TARGET_NUM 1      //!< t = NUM/DEN of the window expected to be valid
+#define BTM_GATE_TARGET_DEN 2
+
+//! k: corpus windows the gate scores and averages. See the t paragraph above for why it
+//! is 2 and not 1 -- at k=1 a zero-work record is ~25 tries from acceptance and no value
+//! of t fixes it, because the forged spread exceeds the marginal miner's. Costs 103.6% of
+//! the pre-2026-12-11 GC_SIMD cap, which is why that table was raised 1.25x.
+#define BTM_GATE_WINDOWS 2
+
+//! N: how many slot blocks a commitment stays usable for, counted as
+//! chain.commitment's slot_depth (1 = none intervened). THE DEPOSIT IS WORTHLESS WITHOUT
+//! THIS. A forged delta does not depend on the base state, so a committed variant is
+//! re-scored against a new base every time a record lands; an inventory bought once would
+//! then yield fresh draws forever and the steady-state cost per forgery would fall to ONE
+//! commitment, less than an honest miner pays per accepted record. 1 rather than 2 because
+//! the ratio halves with every extra block of life, and a reveal that misses its window
+//! loses only the deposit -- while a miner who censors one to collect it gives up ~78x
+//! more in the inclusion incentive (doc sec 4.2).
+#define BTM_COMMIT_EXPIRY_BLOCKS 1
+
+//! The deposit: the minimum fee, in satoshi, the commitment transaction must have paid,
+//! per commitment it carried.
+//!
+//! CONSENSUS and PLACEHOLDER -- must be pinned before this ships, like BTM_GATE_NBITS_0.
+//! The sizing rule, from the measured forged pass rate at k=2, t=1/2 (p_f = 6.33e-3, so
+//! 158 attempts per forgery): set it to alpha*r/158 and forging exactly breaks even, while
+//! an honest miner pays it on each of the 1/t = 2 attempts an accepted record takes, i.e.
+//! 1.27% of the dynamic share. A fixed satoshi amount rather than a fraction because
+//! alpha*r is not knowable when the commitment is published -- it depends on the revealing
+//! block's fees -- and because an immutable module cannot read a parameter that moves. If
+//! the coin's value shifts far enough to matter, that is a new module version and a vote.
+#ifndef BTM_COMMIT_MIN_FEE
+#define BTM_COMMIT_MIN_FEE 0
+#endif
 
 //! 2^(1/2^(n+1)) for n = 0..5, enough to build any 2^(f/64) for integer f.
 static const double btmmoe_root2_[6] = {

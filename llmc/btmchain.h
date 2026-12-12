@@ -66,6 +66,108 @@ the one being validated, so folding in chain order means counting DOWN from coun
 #define BTMCHAIN_BAD_ADDR   (-2)
 #define BTMCHAIN_TOO_SMALL  (-3)
 #define BTMCHAIN_UNAVAILABLE (-4)   /*!< local fault; the node traps rather than returning */
+#define BTMCHAIN_NO_COMMITMENT (-5) /*!< nothing committed this hash below this block */
+
+//! The commitment import's reply, parsed. Pointers alias the caller's buffer.
+typedef struct {
+    unsigned char beacon[32];
+    unsigned long long fee;        /*!< satoshi, this commitment's share of the tx fee */
+    int slot_depth;                /*!< 1 = no slot block intervened */
+    const unsigned char* payout;
+    unsigned int payout_len;
+} btmchain_commitment;
+
+#define BTMCHAIN_COMMITMENT_FIXED 46   /*!< 32 + 8 + 4 + 2 */
+#define BTMCHAIN_COMMITMENT_MAX  (BTMCHAIN_COMMITMENT_FIXED + 520)
+
+//! Parse what chain.commitment wrote. Returns 0 on success, -1 if the blob is malformed.
+//!
+//! Every field is bounds-checked against `size` even though the host wrote it, for the
+//! same reason the record parser checks its own entries: a module that trusts a length it
+//! did not verify is one host bug away from reading out of bounds on every node at once,
+//! and freestanding wasm has no allocator to catch it.
+static inline int btmchain_parse_commitment(const unsigned char* buf, int size,
+                                            btmchain_commitment* out) {
+    if (size < BTMCHAIN_COMMITMENT_FIXED) return -1;
+    memcpy(out->beacon, buf, 32);
+    out->fee = 0;
+    for (int i = 7; i >= 0; i--) out->fee = (out->fee << 8) | buf[32 + i];
+    unsigned int d = 0;
+    for (int i = 3; i >= 0; i--) d = (d << 8) | buf[40 + i];
+    out->slot_depth = (int)d;
+    out->payout_len = (unsigned int)buf[44] | ((unsigned int)buf[45] << 8);
+    if (out->payout_len > 520) return -1;
+    if ((int)(BTMCHAIN_COMMITMENT_FIXED + out->payout_len) != size) return -1;
+    out->payout = buf + BTMCHAIN_COMMITMENT_FIXED;
+    return 0;
+}
+
+
+/*
+THE COMMITMENT IMPORT, and why one call carries four unrelated-looking facts.
+
+    chain.commitment(i32 hash_ptr, i32 out_ptr, i32 cap) -> i32
+
+`hash_ptr` is 32 bytes the MODULE computed over whatever prefix of its own solution it
+chose to commit to -- for this algo, SHA256d over the record's delta entries. The host
+never parses a record, which is the whole point: a commitment rule that needed consensus
+to know where the deltas end would make every algo's internal layout a consensus concern,
+and a module is immutable once voted in while the node's parser keeps evolving (see the
+argument for chain.slot_block_solution above, which runs the same way round).
+
+On success it writes, and returns, 46 + payout_len bytes:
+
+    <beacon:32> <fee:u64 LE> <slot_depth:i32 LE> <payout_len:u16 LE> <payout bytes>
+
+and otherwise BTMCHAIN_NO_COMMITMENT, or the usual BTMCHAIN_* codes. Charged like
+slot_block_solution: one I/O call plus the bytes written.
+
+THE HOST FINDS THE EARLIEST commitment of `hash` at a height STRICTLY BELOW the block being
+validated, which is the rule that makes all four facts safe to rely on. A thief who sees a
+revealed record can of course commit its own copy, but later loses; and "same block" would
+let one miner commit and reveal together.
+
+  * beacon -- the hash of the block that CONFIRMED the commitment. This is the scoring
+    window's only input, replacing a leaf index derived from the delta bytes, which the
+    miner controlled and could therefore re-roll for free: ~250 attempts at milliseconds
+    each against hours for an honest record. The containing block's hash covers the
+    commitment inside it, so it cannot be known when the deltas are chosen; earliest-wins
+    pins WHICH commitment counts, so re-publishing the same hash under a prettier block
+    buys nothing; and the only party who can redraw it is that block's miner, by
+    discarding a block they already found.
+  * payout -- what the coinbase must pay, compared by the module against the payout
+    verify() was handed. Seed binding cannot supply this for an algo like this one: it
+    works when a solution answers a CHALLENGE, and a trained weight delta is a generally
+    better model, so re-rolling a seed leaves it just as valuable to a thief.
+  * fee -- the commitment TRANSACTION's fee, divided by how many commitments that
+    transaction carried, so a pool batching a hundred pays for a hundred. This is the
+    deposit, and it is a fee rather than an output precisely because a fee is
+    unrefundable: every attempt forfeits it, to the miner who confirms it. The module
+    requires its own minimum. Sized so a forger's attempts cost more than the share they
+    are chasing; an honest miner pays it on each of the ~2 attempts an accepted record
+    takes at t=1/2.
+  * slot_depth -- how many blocks OF THIS SLOT lie strictly after the commitment and at or
+    before the block being validated, so 1 means none intervened. The module requires
+    depth <= N. WITHOUT THIS THE DEPOSIT BUYS NOTHING: a forged delta does not depend on
+    the base state, so a committed variant is re-scored against a new base every time a
+    record lands, and an inventory bought once would yield fresh draws forever. Measured
+    lag-1 autocorrelation across states is +0.135, i.e. near-independent, and that is an
+    upper bound.
+
+WHY NOT FOUR CALLS. They are four properties of ONE commitment, found by one seek. Split
+up, a module could read some and skip others, and the gate's safety needs all four -- the
+beacon without the expiry is grindable by inventory, the payout without the beacon is
+bearer-safe but still grindable, and so on. One call also costs one I/O charge instead of
+four.
+
+WHY THE HOST COMPUTES slot_depth RATHER THAN RETURNING HEIGHTS. Every other chain import is
+index-addressed and the module has no concept of a height; exposing heights to let the
+module subtract them would widen the interface for nothing. Counting slot blocks between
+two points is chain structure, which is the host's job by the same argument as block
+parsing.
+
+NOT YET AVAILABLE: the node does not register this import yet.
+*/
 
 #ifdef BTM_ONCHAIN
 
@@ -92,6 +194,21 @@ __attribute__((import_module("chain"), import_name("slot_block_solution")))
 extern int chain_slot_block_solution(int index, void* ptr, int cap);
 #endif
 
+#ifdef BTMCHAIN_STUB_COMMITMENT
+/* MEASUREMENT BUILDS ONLY, for the same reason as the solution stub above: the node does
+ * not register chain.commitment yet, and a module importing it cannot be instantiated.
+ * Reporting "nothing committed" exercises the reject path, which is the CHEAP one, so a
+ * gas measurement taken with this defined UNDERSTATES the real cost -- it skips both
+ * scoring windows. Never build the deployed module with this. */
+static int chain_commitment(const void* hash, void* ptr, int cap) {
+    (void)hash; (void)ptr; (void)cap;
+    return BTMCHAIN_NO_COMMITMENT;
+}
+#else
+__attribute__((import_module("chain"), import_name("commitment")))
+extern int chain_commitment(const void* hash, void* ptr, int cap);
+#endif
+
 typedef struct { int n; } btmchain;
 
 static inline int btmchain_open(btmchain* ch) {
@@ -110,6 +227,11 @@ static inline int btmchain_solution(const btmchain* ch, int index,
     (void)ch;
     if (cap > (size_t)0x7fffffff) cap = 0x7fffffff;
     return chain_slot_block_solution(index, dst, (int)cap);
+}
+static inline int btmchain_commitment_raw(const unsigned char hash[32],
+                                          unsigned char* dst, size_t cap) {
+    if (cap > (size_t)0x7fffffff) cap = 0x7fffffff;
+    return chain_commitment(hash, dst, (int)cap);
 }
 
 #else  /* ---- native test backend: a local chain file stands in for the slot ---- */
@@ -236,6 +358,40 @@ static inline int btmchain_fold(const btmchain* ch, int max_records,
     }
     return folded;
 }
+
+#ifndef BTM_ONCHAIN
+/* The native harness has no commitment store, so one is INJECTED by main(). This path can
+ * therefore exercise the two-window scoring that follows from a commitment, and cannot
+ * test the commitment RULE itself -- earliest-wins, strictly-below, the fee and the expiry
+ * all live in the node. Keep that distinction when reading harness output: a record the
+ * native path accepts may still be rejected on-chain for its commitment alone. */
+static unsigned char btmchain_inj_[BTMCHAIN_COMMITMENT_MAX];
+static int btmchain_inj_size_ = BTMCHAIN_NO_COMMITMENT;
+
+static inline void btmchain_set_commitment(const unsigned char beacon[32],
+                                           unsigned long long fee, int slot_depth,
+                                           const unsigned char* payout,
+                                           unsigned int payout_len) {
+    if (payout_len > 520) { btmchain_inj_size_ = BTMCHAIN_NO_COMMITMENT; return; }
+    memcpy(btmchain_inj_, beacon, 32);
+    for (int i = 0; i < 8; i++) btmchain_inj_[32 + i] = (unsigned char)(fee >> (8 * i));
+    for (int i = 0; i < 4; i++)
+        btmchain_inj_[40 + i] = (unsigned char)((unsigned int)slot_depth >> (8 * i));
+    btmchain_inj_[44] = (unsigned char)(payout_len & 0xff);
+    btmchain_inj_[45] = (unsigned char)(payout_len >> 8);
+    if (payout_len) memcpy(btmchain_inj_ + BTMCHAIN_COMMITMENT_FIXED, payout, payout_len);
+    btmchain_inj_size_ = (int)(BTMCHAIN_COMMITMENT_FIXED + payout_len);
+}
+
+static inline int btmchain_commitment_raw(const unsigned char hash[32],
+                                          unsigned char* dst, size_t cap) {
+    (void)hash;                      /* one injected commitment, so the hash is not a key */
+    if (btmchain_inj_size_ < 0) return btmchain_inj_size_;
+    if (cap < (size_t)btmchain_inj_size_) return BTMCHAIN_TOO_SMALL;
+    memcpy(dst, btmchain_inj_, (size_t)btmchain_inj_size_);
+    return btmchain_inj_size_;
+}
+#endif
 
 //! V for the retargeting rule: how many of the last `window` slot blocks carried a valid
 //! solution. Costs one I/O call per probe and ZERO bytes, which is why the rule counts

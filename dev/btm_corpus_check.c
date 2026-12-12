@@ -37,7 +37,7 @@ int main(int argc, char** argv) {
         fprintf(stderr,
                 "usage:\n"
                 "  %s fold <index> <n_leaves> <leaf_hex> [sibling_hex ...]\n"
-                "  %s index <prev_head_hex> <delta_hex> <n_leaves>   (prefix = prev||delta)\n"
+                "  %s index <delta_hex> <beacon_hex> <ordinal> <n_leaves>\n"
                 "  %s depth <n_leaves>\n", argv[0], argv[0], argv[0]);
         return 2;
     }
@@ -66,18 +66,25 @@ int main(int argc, char** argv) {
     }
 
     if (!strcmp(argv[1], "index")) {
-        if (argc < 5) return 2;
-        // The caller hands btmc_leaf_index a PREFIX of the chaining preimage, so build
-        // one here: prev_head, then the delta bytes. The real miner/verifier already has
-        // this laid out contiguously and passes a pointer into the record itself.
-        size_t dlen = strlen(argv[3]) / 2;
-        unsigned char* buf = (unsigned char*)malloc(32 + (dlen ? dlen : 1));
-        if (unhex(argv[2], buf, 32) != 32) return 2;
-        if (dlen && unhex(argv[3], buf + 32, dlen) < 0) return 2;
-        uint64_t n_leaves = strtoull(argv[4], NULL, 10);
-        printf("%llu\n",
-               (unsigned long long)btmc_leaf_index(buf, 32 + dlen, n_leaves));
-        free(buf);
+        if (argc < 6) return 2;
+        // The window is SHA256d(delta_hash || beacon || ordinal). prev_head is no longer
+        // in it, and that is not a simplification: the commitment this hash keys is
+        // published before the record exists, and prev_head moves between commit and
+        // reveal (llmc/btmcorpus.h). Takes the raw delta bytes and hashes them here, so
+        // the tool shows both halves of what the miner computes.
+        size_t dlen = strlen(argv[2]) / 2;
+        unsigned char* deltas = (unsigned char*)malloc(dlen ? dlen : 1);
+        unsigned char delta_hash[32], beacon[32];
+        if (dlen && unhex(argv[2], deltas, dlen) < 0) return 2;
+        if (unhex(argv[3], beacon, 32) != 32) return 2;
+        btmc_delta_hash(deltas, dlen, delta_hash);
+        uint32_t ordinal = (uint32_t)strtoul(argv[4], NULL, 10);
+        uint64_t n_leaves = strtoull(argv[5], NULL, 10);
+        printf("delta_hash ");
+        puthex(delta_hash, 32);
+        printf("\nleaf %llu\n",
+               (unsigned long long)btmc_leaf_index(delta_hash, beacon, ordinal, n_leaves));
+        free(deltas);
         return 0;
     }
 

@@ -1621,6 +1621,20 @@ static void btm_factors_free(btm_factors* fx) {
 // router matrix, and a rotating subset of TRUNK_EXPERTS_PER_BLOCK experts per
 // layer chosen by the attempt seed (miner's free choice -- the record commits
 // values, not the selection procedure). Val batch = 64 tokens (B=1, T=64).
+//! Mean loss over the BTM_GATE_WINDOWS scored windows, summed in ordinal order and
+//! divided by k -- the same sequence of single-rounded f32 operations as the verifier's
+//! btmv_score, so the miner's advisory numbers are comparable to the ones that decide it.
+static float btmm_mean_loss(GPT2* model,
+                            int vin[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T],
+                            int vtar[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T]) {
+    float acc = 0.0f;
+    for (int w = 0; w < BTM_GATE_WINDOWS; w++) {
+        gpt2_forward(model, vin[w], vtar[w], 1, BTM_CORPUS_SCORE_T);
+        acc += model->mean_loss;
+    }
+    return acc / (float)BTM_GATE_WINDOWS;
+}
+
 int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
                      uchar* block_hash, uchar* cp, size_t cp_bytes,
                      int depth, unsigned int attempt_seed) {
@@ -1934,7 +1948,10 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
     // derives the entry size from the declared depth byte.
     const int proof_depth_max = btmc_depth(BTM_CORPUS_N_LEAVES);
     const size_t proof_bytes_max = (size_t)BTM2_PROOF_FIXED_BYTES + (size_t)proof_depth_max * 32;
-    size_t rec_bytes = BTM2_HEADER_BYTES + delta_bytes + proof_bytes_max;
+    // BTM_GATE_WINDOWS proofs now, not one: the gate averages k windows, so the record
+    // carries a proof per window. ~1 KB each against a ~427 KB record.
+    size_t rec_bytes = BTM2_HEADER_BYTES + delta_bytes
+                     + (size_t)BTM_GATE_WINDOWS * proof_bytes_max;
     uchar* rec = (uchar*)mallocCheck(rec_bytes);
     // prev_head. An explicit block_hash wins (the dev path, for reproducing a specific
     // record); otherwise the chain's FIRST record chains from BTM_GENESIS_STATE_ID.
@@ -1948,7 +1965,7 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
     // the record looks well-formed and simply never validates.
     if (block_hash) memcpy(rec, block_hash, 32);
     else memcpy(rec, BTM_GENESIS_STATE_ID, 32);
-    uint16_t n_entries = (uint16_t)(n_mat + 1);  // + the corpus proof
+    uint16_t n_entries = (uint16_t)(n_mat + BTM_GATE_WINDOWS);  // + one proof per window
     memcpy(rec + 32, &n_entries, 2);
     uchar* e = rec + BTM2_HEADER_BYTES;
     // Where each entry landed, so the diagnostic below can re-apply the quantized delta
@@ -1988,12 +2005,26 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
         e += (mexpert[i] < 0 ? 8 : 12) + (size_t)out * r + (size_t)r * in;
     }
 
-    // --- corpus proof -------------------------------------------------------------
-    // `rec` already holds prev_head in bytes 0..32 (the head is overwritten below), so it
-    // IS the chaining preimage and the index prefix is contiguous: everything up to where
-    // the proof entry starts.
+    // --- corpus proofs, one per scored window -------------------------------------
+    //
+    // THE WINDOWS COME FROM THE BEACON, not from the record's own bytes. The superseded
+    // rule hashed the chaining preimage up to here, which the miner controls: perturb one
+    // quantized factor, recompute, re-score, keep whatever window flatters the record.
+    // Now the index is SHA256d(delta_hash || beacon || ordinal), where delta_hash is what
+    // was committed on chain BEFORE the beacon existed, so there is nothing to re-roll
+    // (llmc/btmcorpus.h, llmc/btmchain.h).
     const size_t prefix_len = BTM2_HEADER_BYTES + delta_bytes;
-    uint64_t leaf_index = btmc_leaf_index(rec, prefix_len, BTM_CORPUS_N_LEAVES);
+    uchar delta_hash[32], beacon[32];
+    btmc_delta_hash(rec + BTM2_HEADER_BYTES, delta_bytes, delta_hash);
+    btmc_dev_beacon(beacon);
+    printf("commitment: delta hash ");
+    for (int i = 0; i < 32; i++) printf("%02x", delta_hash[i]);
+    printf("\n            beacon     ");
+    for (int i = 0; i < 32; i++) printf("%02x", beacon[i]);
+    printf("\n");
+    printf("  on chain this is the 32-byte push of OP_SOLUTIONCOMMIT, and the beacon is\n"
+           "  the hash of the block that confirms it -- NOT a value a miner picks. Here it\n"
+           "  comes from BTM_BEACON (or a sentinel) so the native harness can agree.\n");
 
     btmcb_corpus corpus;
     if (btmcb_corpus_open(&corpus, train_tokens) != 0) exit(1);
@@ -2003,79 +2034,108 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
                (unsigned long long)corpus.n_leaves, (unsigned long long)BTM_CORPUS_N_LEAVES);
         exit(1);
     }
-    uchar leaf[BTMC_LEAF_BYTES];
-    if (btmcb_corpus_read_leaf(&corpus, leaf_index, leaf) != 0) {
-        printf("error: cannot read corpus leaf %llu\n", (unsigned long long)leaf_index);
-        exit(1);
+
+    uchar root_want[32];
+    {
+        const char* hx = BTM_CORPUS_ROOT_HEX;
+        for (int i = 0; i < 32; i++) {
+            unsigned v; sscanf(hx + 2 * i, "%2x", &v); root_want[i] = (uchar)v;
+        }
     }
-    // The sibling path. Two routes, and the fast one is strongly preferred:
-    //
-    //   corpus_tree.bin (btm_corpus_root.py --save-tree) holds every level, so a path is
-    //   one 32-byte read per level: 0.04 ms, no residency, flat in corpus size.
-    //
-    //   Without it, the level-0 array has to be loaded (or rehashed) and folded, which is
-    //   O(n_leaves): measured at 5.7 ms for 4279 leaves and 17 s for 12.5M, i.e. ~240 s
-    //   and ~6 GB resident at 177M. Correct, but it would dominate mining.
-    uchar sibs[BTMC_MAX_DEPTH * 32];
-    int n_sibs = 0;
-    const char* treef = getenv("BTM_CORPUS_TREE");
-    if (!treef) treef = "corpus_tree.bin";
-    int prc = btmcb_path_from_tree(treef, BTM_CORPUS_N_LEAVES, leaf_index, sibs, &n_sibs);
-    if (prc != 0) {
-        printf("%s unusable (rc=%d); falling back to folding the level-0 array. "
-               "Generate it with dev/btm_corpus_root.py --save-tree to avoid this.\n",
-               treef, prc);
-        uint64_t nl = 0;
-        uchar* leaves = btmcb_load_leaves("corpus_leaves.bin", &nl);
-        if (!leaves || nl != BTM_CORPUS_N_LEAVES) {
+
+    // Kept as the proofs are built: the miner scores the SAME windows a verifier will,
+    // obtained the same way, so its advisory improvement is the gate's quantity.
+    int vin[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T];
+    int vtar[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T];
+    size_t proof_off = prefix_len;
+    for (int w = 0; w < BTM_GATE_WINDOWS; w++) {
+        uint64_t leaf_index = btmc_leaf_index(delta_hash, beacon, (uint32_t)w,
+                                              BTM_CORPUS_N_LEAVES);
+        uchar leaf[BTMC_LEAF_BYTES];
+        if (btmcb_corpus_read_leaf(&corpus, leaf_index, leaf) != 0) {
+            printf("error: cannot read corpus leaf %llu\n", (unsigned long long)leaf_index);
+            exit(1);
+        }
+        // The sibling path. Two routes, and the fast one is strongly preferred:
+        //
+        //   corpus_tree.bin (btm_corpus_root.py --save-tree) holds every level, so a path
+        //   is one 32-byte read per level: 0.04 ms, no residency, flat in corpus size.
+        //
+        //   Without it, the level-0 array has to be loaded (or rehashed) and folded, which
+        //   is O(n_leaves): measured at 5.7 ms for 4279 leaves and 17 s for 12.5M, i.e.
+        //   ~240 s and ~6 GB resident at 177M -- and now PER WINDOW, since the fold is
+        //   destructive and cannot be shared. Generate the tree.
+        uchar sibs[BTMC_MAX_DEPTH * 32];
+        int n_sibs = 0;
+        const char* treef = getenv("BTM_CORPUS_TREE");
+        if (!treef) treef = "corpus_tree.bin";
+        int prc = btmcb_path_from_tree(treef, BTM_CORPUS_N_LEAVES, leaf_index, sibs, &n_sibs);
+        if (prc != 0) {
+            printf("%s unusable (rc=%d); falling back to folding the level-0 array for "
+                   "window %d of %d. Generate it with dev/btm_corpus_root.py --save-tree "
+                   "to avoid this.\n", treef, prc, w, BTM_GATE_WINDOWS);
+            uint64_t nl = 0;
+            uchar* leaves = btmcb_load_leaves("corpus_leaves.bin", &nl);
+            if (!leaves || nl != BTM_CORPUS_N_LEAVES) {
+                free(leaves);
+                printf("corpus_leaves.bin missing or stale; rehashing %llu leaves\n",
+                       (unsigned long long)corpus.n_leaves);
+                leaves = btmcb_build_leaves(&corpus, &nl);
+            }
+            if (!leaves || nl != BTM_CORPUS_N_LEAVES) {
+                printf("error: have %llu level-0 hashes, BTM_CORPUS_N_LEAVES is %llu\n",
+                       (unsigned long long)nl, (unsigned long long)BTM_CORPUS_N_LEAVES);
+                exit(1);
+            }
+            // Consumes `leaves` (folds in place) rather than copying it: at 177M leaves a
+            // copy would add 6 GB to the miner's peak for no benefit.
+            if (btmcb_path_destructive(leaves, nl, leaf_index, sibs, &n_sibs) != 0) {
+                printf("error: cannot build a path for leaf %llu\n",
+                       (unsigned long long)leaf_index);
+                exit(1);
+            }
             free(leaves);
-            printf("corpus_leaves.bin missing or stale; rehashing %llu leaves\n",
-                   (unsigned long long)corpus.n_leaves);
-            leaves = btmcb_build_leaves(&corpus, &nl);
         }
-        if (!leaves || nl != BTM_CORPUS_N_LEAVES) {
-            printf("error: have %llu level-0 hashes, BTM_CORPUS_N_LEAVES is %llu\n",
-                   (unsigned long long)nl, (unsigned long long)BTM_CORPUS_N_LEAVES);
+
+        // Self-check before publishing: fold our own proof with the VERIFIER's code and
+        // compare against the committed root. A miner that skips this publishes records
+        // every verifier rejects, and learns about it only from an empty wallet.
+        {
+            uchar got[32];
+            int rc = btmc_fold(leaf_index, BTM_CORPUS_N_LEAVES, leaf, sibs, n_sibs, got);
+            if (rc != 0 || memcmp(got, root_want, 32) != 0) {
+                printf("error: own corpus proof %d does not fold to BTM_CORPUS_ROOT "
+                       "(rc=%d)\n", w, rc);
+                exit(1);
+            }
+        }
+        size_t wrote = btmcb_write_proof_entry(rec + proof_off, leaf_index, leaf,
+                                               sibs, n_sibs);
+        if (wrote > proof_bytes_max) {
+            printf("error: proof entry %d is %zu bytes, buffer holds %zu\n",
+                   w, wrote, proof_bytes_max);
             exit(1);
         }
-        // Consumes `leaves` (folds in place) rather than copying it: at 177M leaves a
-        // copy would add 6 GB to the miner's peak for no benefit.
-        if (btmcb_path_destructive(leaves, nl, leaf_index, sibs, &n_sibs) != 0) {
-            printf("error: cannot build a path for leaf %llu\n", (unsigned long long)leaf_index);
-            exit(1);
+        for (int j = 0; j < BTM_CORPUS_SCORE_T; j++) {
+            uint16_t a, b;
+            memcpy(&a, leaf + 2 * j, 2);
+            memcpy(&b, leaf + 2 * (j + 1), 2);
+            vin[w][j] = (int)a;
+            vtar[w][j] = (int)b;  // next-token targets: a 64-token leaf scores 63
         }
-        free(leaves);
+        printf("  window %d: leaf %llu, depth %d, %zu bytes\n",
+               w, (unsigned long long)leaf_index, n_sibs, wrote);
+        proof_off += wrote;
     }
     btmcb_corpus_close(&corpus);
 
-    // Self-check before publishing: fold our own proof with the VERIFIER's code and
-    // compare against the committed root. A miner that skips this publishes records every
-    // verifier rejects, and learns about it only from an empty wallet.
-    {
-        uchar want[32], got[32];
-        const char* hx = BTM_CORPUS_ROOT_HEX;
-        for (int i = 0; i < 32; i++) {
-            unsigned v; sscanf(hx + 2 * i, "%2x", &v); want[i] = (uchar)v;
-        }
-        int rc = btmc_fold(leaf_index, BTM_CORPUS_N_LEAVES, leaf, sibs, n_sibs, got);
-        if (rc != 0 || memcmp(got, want, 32) != 0) {
-            printf("error: own corpus proof does not fold to BTM_CORPUS_ROOT (rc=%d)\n", rc);
-            exit(1);
-        }
-    }
-    size_t wrote = btmcb_write_proof_entry(rec + prefix_len, leaf_index, leaf, sibs, n_sibs);
-    if (wrote > proof_bytes_max) {
-        printf("error: proof entry is %zu bytes, buffer holds %zu\n", wrote, proof_bytes_max);
-        exit(1);
-    }
     // Trim to what was actually written. A promoted-level path is shorter than the
     // deepest one, and the record must end where its last entry ends -- a verifier sizes
-    // the entry from its declared depth, so any slack would desynchronise the chain walk
+    // each entry from its declared depth, so any slack would desynchronise the chain walk
     // and would also put uninitialised bytes under the chained hash.
-    rec_bytes = prefix_len + wrote;
-    printf("corpus proof: leaf %llu of %llu, depth %d, %zu bytes (record %zu bytes)\n",
-           (unsigned long long)leaf_index, (unsigned long long)BTM_CORPUS_N_LEAVES,
-           n_sibs, wrote, rec_bytes);
+    rec_bytes = proof_off;
+    printf("%d corpus proofs over %llu leaves; record %zu bytes\n",
+           BTM_GATE_WINDOWS, (unsigned long long)BTM_CORPUS_N_LEAVES, rec_bytes);
 
     uchar hash[32], hash2[32];
     sha256_hash(rec, rec_bytes, hash);
@@ -2088,19 +2148,13 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
     // val on 64 tokens: acts were sized for the training B,T -- free for lazy realloc
     free(model.acts_memory);
     model.acts_memory = NULL;
-    // Scored on the window the proof carries -- the same bytes a verifier will score,
-    // obtained the same way. No dataloader: the verifier has no corpus to load one from.
-    int vin[BTM_CORPUS_SCORE_T], vtar[BTM_CORPUS_SCORE_T];
-    for (int j = 0; j < BTM_CORPUS_SCORE_T; j++) {
-        uint16_t a, b;
-        memcpy(&a, leaf + 2 * j, 2);
-        memcpy(&b, leaf + 2 * (j + 1), 2);
-        vin[j] = (int)a;
-        vtar[j] = (int)b;   // next-token targets, so a 64-token leaf scores 63 predictions
+    // The windows were captured as the proofs were built, above -- no dataloader, since
+    // the verifier has no corpus to load one from.
+    for (int w = 0; w < BTM_GATE_WINDOWS; w++) {
+        printf("window %d inputs:", w);
+        for (int j = 0; j < BTM_CORPUS_SCORE_T; j++) printf(" %d", vin[w][j]);
+        printf("\n");
     }
-    printf("inputs:");
-    for (int j = 0; j < BTM_CORPUS_SCORE_T; j++) printf(" %d", vin[j]);
-    printf("\n");
 
     // --- DIAGNOSTIC: where does the record's improvement go? -------------------------
     //
@@ -2126,8 +2180,7 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
             memcpy(model.params_memory + woff[i], wfrozen + foff[i],
                    (size_t)mout[i] * min_[i] * sizeof(float));
         }
-        gpt2_forward(&model, vin, vtar, 1, BTM_CORPUS_SCORE_T);
-        base_loss_local = model.mean_loss;
+        base_loss_local = btmm_mean_loss(&model, vin, vtar);
 
         // 2. the FLOAT delta, applied exactly as the training loop does.
         for (int i = 0; i < n_mat; i++) {
@@ -2146,8 +2199,7 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
                 }
             }
         }
-        gpt2_forward(&model, vin, vtar, 1, BTM_CORPUS_SCORE_T);
-        unquant_loss = model.mean_loss;
+        unquant_loss = btmm_mean_loss(&model, vin, vtar);
 
         // 3. back to the QUANTIZED delta -- the state the record encodes, and the one
         //    the advisory val loss below must report.
@@ -2170,9 +2222,9 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
         }
     }
 
-    gpt2_forward(&model, vin, vtar, 1, BTM_CORPUS_SCORE_T);
-    float val_loss = model.mean_loss;
-    printf("attempt seed %u: val loss %f\n", attempt_seed, val_loss);
+    float val_loss = btmm_mean_loss(&model, vin, vtar);
+    printf("attempt seed %u: val loss %f (mean of %d windows)\n",
+           attempt_seed, val_loss, BTM_GATE_WINDOWS);
     printf("attempt seed %u: DIAG base %f  float-delta %f  quantized %f\n",
            attempt_seed, base_loss_local, unquant_loss, val_loss);
     printf("attempt seed %u: DIAG improvement float %+.8f  quantized %+.8f  "

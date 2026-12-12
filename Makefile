@@ -404,6 +404,10 @@ eval_gpt2_btm_trunk_f32_algo.wasm: eval_gpt2_btm_trunk_f32.c
 	$(WASI_CLANG) --target=wasm32-wasip1 --sysroot=$(WASI_SYSROOT) -O2 -msimd128 $(FP_STRICT) -DBTM_ONCHAIN $^ -o $@ \
 	    -nodefaultlibs -nostartfiles -lc $(WASI_BUILTINS) \
 	    -Wl,--no-entry -Wl,--export=verify
+# The import list is derived from the import_name attributes in llmc/btmchain.h and
+# llmc/btmstate.h, not hardcoded. It used to grep '^slot_block', which silently omitted
+# chain.commitment when that import was added -- a diagnostic that under-reports is worse
+# than none, since the node refuses a module importing anything it does not provide.
 	@n=$$(strings -a $@ | grep -c __imported_wasi || true); \
 	 if [ "$$n" != "0" ]; then \
 	   echo "ERROR: $@ has $$n WASI imports; the node provides none and will refuse it:"; \
@@ -411,7 +415,9 @@ eval_gpt2_btm_trunk_f32_algo.wasm: eval_gpt2_btm_trunk_f32.c
 	   rm -f $@; exit 1; \
 	 fi; \
 	 echo "$@: 0 WASI imports; chain imports:"; \
-	 strings -a $@ | grep -E '^slot_block' | sort -u | sed 's/^/  chain./' 
+	 pat=$$(grep -ho 'import_name("[a-z_]*")' llmc/btmchain.h llmc/btmstate.h \
+	        | sed 's/.*("//; s/")//' | sort -u | paste -sd'|'); \
+	 strings -a $@ | grep -E "^($$pat)$$" | sort -u | sed 's/^/  chain./' 
 
 test_gpt2: test_gpt2.c
 	$(CC) $(CFLAGS) $(INCLUDES) $(LDFLAGS) $^ $(LDLIBS) $(OUTPUT_FILE)

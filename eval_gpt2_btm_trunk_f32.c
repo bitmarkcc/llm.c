@@ -51,6 +51,11 @@ miner; the v2 logic starts at "v2 LoRA miner" near the end of the file.
 // defines: corpus-commitment VERIFICATION (freestanding half) + the committed root
 #include "llmc/btmcorpus.h"
 #include "llmc/btmcorpus_params.h"
+// defines: the chain source, its fold-and-discard iterator, and the commitment import.
+// Unconditional, because btmv_proof_window reads the commitment through it and that
+// function is shared by the native harness and the on-chain verify() -- which is the
+// invariant that keeps the two from drifting on any rule that decides a solution.
+#include "llmc/btmchain.h"
 
 // defines: the trunk geometry (E, K, H, L, C, V) -- CONSENSUS, single source of truth
 #include "llmc/btmtrunk_params.h"
@@ -1604,7 +1609,9 @@ void gpt2_build_from_chain_trunk(GPT2 *model, uchar* cp, size_t cp_bytes, size_t
 //! Shared by the native harness and the on-chain verify(), so the two cannot drift on any
 //! rule that decides whether a record is a solution.
 static int btmv_proof_window(const uchar* rec, size_t rec_len, const uchar prev_head[32],
-                             int* vin, int* vtar) {
+                             const uchar* payout, uint32_t payout_len,
+                             int vin[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T],
+                             int vtar[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T]) {
     if (rec_len < BTM2_HEADER_BYTES) {
         BTMLOG("no valid solution: record is shorter than its own header\n");
         return 1;
@@ -1634,11 +1641,17 @@ static int btmv_proof_window(const uchar* rec, size_t rec_len, const uchar prev_
     // carries the window it was scored on plus a Merkle path to the root this module
     // commits to; everything checked here arrives in the record, so verification needs no
     // data availability at all (llmc/btmcorpus.h).
-    const unsigned char* proof = NULL;
+    const unsigned char* proofs[BTM_GATE_WINDOWS];
     size_t delta_len = 0;
     {
         uint16_t n_ent;
         memcpy(&n_ent, rec + 32, 2);
+        if (n_ent < BTM_GATE_WINDOWS + 1) {
+            BTMLOG("no valid solution: %u entries cannot hold %d proofs and a delta\n",
+                   n_ent, BTM_GATE_WINDOWS);
+            btm_free(preimage);
+            return 1;
+        }
         const unsigned char* e = rec + BTM2_HEADER_BYTES;
         size_t left = rec_len - BTM2_HEADER_BYTES;
         for (uint16_t i = 0; i < n_ent; i++) {
@@ -1648,97 +1661,177 @@ static int btmv_proof_window(const uchar* rec, size_t rec_len, const uchar prev_
                 btm_free(preimage);
                 return 1;
             }
-            if (e[2] == BTM2_DELTA_CORPUS_PROOF) {
-                // Must be the LAST entry: the index is derived from the prefix ending
-                // here, so a proof anywhere else would be covered by its own input.
-                if (i + 1 != n_ent) {
-                    BTMLOG("no valid solution: corpus proof is entry %u of %u, not last\n",
-                           i, n_ent);
-                    btm_free(preimage);
-                    return 1;
-                }
-                proof = e;
-            } else {
-                delta_len += esz;
+            // The proofs are the LAST BTM_GATE_WINDOWS entries, in window order, and
+            // nothing else may be. The window no longer depends on the proofs -- it comes
+            // from the beacon -- so this is not the anti-circularity rule it used to be.
+            // It is now what makes "the delta entries" a canonical contiguous byte range,
+            // which is what btmc_delta_hash is taken over and therefore what the on-chain
+            // commitment is a commitment TO. A proof in the middle would move those bytes
+            // and the lookup would miss.
+            const int want_proof = (i >= (uint16_t)(n_ent - BTM_GATE_WINDOWS));
+            const int is_proof = (e[2] == BTM2_DELTA_CORPUS_PROOF);
+            if (want_proof != is_proof) {
+                BTMLOG("no valid solution: entry %u of %u is %sa corpus proof and the "
+                       "last %d entries must be exactly the proofs\n",
+                       i, n_ent, is_proof ? "" : "not ", BTM_GATE_WINDOWS);
+                btm_free(preimage);
+                return 1;
             }
+            if (is_proof) proofs[i - (n_ent - BTM_GATE_WINDOWS)] = e;
+            else delta_len += esz;
             e += esz;
             left -= esz;
         }
     }
-    if (!proof) {
-        BTMLOG("no valid solution: record carries no corpus proof\n");
-        btm_free(preimage);
-        return 1;
-    }
 
-    uint64_t claimed = 0;
-    for (int i = 7; i >= 0; i--) claimed = (claimed << 8) | proof[4 + i];
-    const unsigned char* leaf = proof + 12;
-    int n_sibs = proof[12 + BTMC_LEAF_BYTES];
-    const unsigned char* sibs = proof + 13 + BTMC_LEAF_BYTES;
-
-    // 1. the window must be the one this record's deltas commit to. `preimage` already
-    //    holds prev_head in its first 32 bytes, so the prefix is contiguous.
-    uint64_t expect = btmc_leaf_index(preimage, BTM2_HEADER_BYTES + delta_len,
-                                      BTM_CORPUS_N_LEAVES);
+    // What the chain was asked about: SHA256d over the delta entries alone, taken from the
+    // RECORD and not the preimage -- prev_head must not be in it (llmc/btmcorpus.h).
+    unsigned char delta_hash[32];
+    btmc_delta_hash(rec + BTM2_HEADER_BYTES, delta_len, delta_hash);
     btm_free(preimage);
-    if (claimed != expect) {
-        BTMLOG("no valid solution: proof names leaf %llu, deltas commit to %llu\n",
-               (unsigned long long)claimed, (unsigned long long)expect);
+
+    // --- the commitment: the beacon, and the three rules that come with it ------------
+    //
+    // ALL OF IT HAPPENS HERE, in the function the native harness and verify() share, so
+    // the two cannot drift on a rule that decides whether a record is a solution. It is
+    // also the only place the record's delta range is parsed, so the hash the chain is
+    // asked about is by construction the one the proofs are checked against.
+    unsigned char beacon[32];
+    {
+        unsigned char cbuf[BTMCHAIN_COMMITMENT_MAX];
+        int csz = btmchain_commitment_raw(delta_hash, cbuf, sizeof cbuf);
+        if (csz < 0) {
+            // NO COMMITMENT IS NOT A PASS. Without one there is no beacon, so there is no
+            // window that was not chosen by the miner -- which is the entire defence.
+            BTMLOG("no valid solution: no commitment for this record's deltas (%d)\n", csz);
+            return 1;
+        }
+        btmchain_commitment c;
+        if (btmchain_parse_commitment(cbuf, csz, &c) != 0) {
+            BTMLOG("no valid solution: malformed commitment reply (%d bytes)\n", csz);
+            return 1;
+        }
+        // 1. PAYOUT BINDING, which seed binding cannot give this algo: verify() does not
+        //    hash the payout, so without this the record is a bearer instrument and
+        //    whoever mines it can redirect the dynamic share by rewriting one chunk.
+        if (payout_len != c.payout_len
+            || (payout_len && memcmp(payout, c.payout, payout_len) != 0)) {
+            BTMLOG("no valid solution: payout is %u bytes, the commitment bound %u\n",
+                   payout_len, c.payout_len);
+            return 1;
+        }
+        // 2. THE DEPOSIT. Every attempt forfeits it, so a forger pays per draw.
+        if (c.fee < (unsigned long long)BTM_COMMIT_MIN_FEE) {
+            BTMLOG("no valid solution: commitment paid %llu, needs %llu\n",
+                   c.fee, (unsigned long long)BTM_COMMIT_MIN_FEE);
+            return 1;
+        }
+        // 3. EXPIRY. Without it the deposit buys nothing: a forged delta is re-scored
+        //    against a new base whenever a record lands, so an inventory bought once
+        //    would yield fresh draws forever.
+        if (c.slot_depth < 1 || c.slot_depth > BTM_COMMIT_EXPIRY_BLOCKS) {
+            BTMLOG("no valid solution: commitment is %d slot blocks back, limit %d\n",
+                   c.slot_depth, BTM_COMMIT_EXPIRY_BLOCKS);
+            return 1;
+        }
+        memcpy(beacon, c.beacon, 32);
+        BTMLOG("commitment ok: depth %d, fee %llu, payout %u bytes\n",
+               c.slot_depth, c.fee, c.payout_len);
+    }
+
+    unsigned char want_root[32];
+    if (btm_unhex(BTM_CORPUS_ROOT_HEX, want_root, 32) != 0) {
+        BTMLOG("no valid solution: BTM_CORPUS_ROOT_HEX is not 64 hex digits\n");
         return 1;
     }
-    // 2. the window must really be in the committed corpus.
-    {
-        unsigned char want[32], got[32];
-        if (btm_unhex(BTM_CORPUS_ROOT_HEX, want, 32) != 0) {
-            BTMLOG("no valid solution: BTM_CORPUS_ROOT_HEX is not 64 hex digits\n");
-            return 1;
-        }
-        int rc = btmc_fold(claimed, BTM_CORPUS_N_LEAVES, leaf, sibs, n_sibs, got);
-        if (rc != 0 || memcmp(got, want, 32) != 0) {
-            BTMLOG("no valid solution: corpus proof does not fold to the root (rc=%d)\n", rc);
-            return 1;
-        }
-    }
-    BTMLOG("corpus proof ok: leaf %llu of %llu, depth %d\n",
-           (unsigned long long)claimed, (unsigned long long)BTM_CORPUS_N_LEAVES, n_sibs);
 
-    // The window, as next-token pairs: a 64-token leaf scores 63 predictions.
-    for (int j = 0; j < BTM_CORPUS_SCORE_T; j++) {
-        uint16_t a, b;
-        memcpy(&a, leaf + 2 * j, 2);
-        memcpy(&b, leaf + 2 * (j + 1), 2);
-        vin[j] = (int)a;
-        vtar[j] = (int)b;
-    }
-    // The tokens are uint16 out of the record, so they can name an id the model has no
-    // embedding for -- 65535 against a vocab of 16384. The proof must fold to the
-    // committed root, so in practice they are the real corpus's and all in range; this is
-    // the defence in depth, and it turns what would otherwise be a trap deep in
-    // gpt2_forward's index check into an ordinary "no valid solution".
-    for (int j = 0; j < BTM_CORPUS_SCORE_T; j++) {
-        if (vin[j] >= TRUNK_VOCAB || vtar[j] >= TRUNK_VOCAB) {
-            BTMLOG("no valid solution: window token %d out of vocab range (%d >= %d)\n",
-                   j, vin[j] > vtar[j] ? vin[j] : vtar[j], TRUNK_VOCAB);
+    for (int w = 0; w < BTM_GATE_WINDOWS; w++) {
+        const unsigned char* proof = proofs[w];
+        uint64_t claimed = 0;
+        for (int i = 7; i >= 0; i--) claimed = (claimed << 8) | proof[4 + i];
+        const unsigned char* leaf = proof + 12;
+        int n_sibs = proof[12 + BTMC_LEAF_BYTES];
+        const unsigned char* sibs = proof + 13 + BTMC_LEAF_BYTES;
+
+        // 1. the window must be the one the BEACON picked for this record and ordinal.
+        //    Nothing the miner controls is in that preimage: the deltas only enter as a
+        //    hash they committed before the beacon existed.
+        uint64_t expect = btmc_leaf_index(delta_hash, beacon, (uint32_t)w,
+                                          BTM_CORPUS_N_LEAVES);
+        if (claimed != expect) {
+            BTMLOG("no valid solution: proof %d names leaf %llu, the beacon picks %llu\n",
+                   w, (unsigned long long)claimed, (unsigned long long)expect);
             return 1;
         }
+        // 2. the window must really be in the committed corpus.
+        {
+            unsigned char got[32];
+            int rc = btmc_fold(claimed, BTM_CORPUS_N_LEAVES, leaf, sibs, n_sibs, got);
+            if (rc != 0 || memcmp(got, want_root, 32) != 0) {
+                BTMLOG("no valid solution: proof %d does not fold to the root (rc=%d)\n",
+                       w, rc);
+                return 1;
+            }
+        }
+        BTMLOG("corpus proof %d ok: leaf %llu of %llu, depth %d\n",
+               w, (unsigned long long)claimed, (unsigned long long)BTM_CORPUS_N_LEAVES,
+               n_sibs);
+
+        // The window, as next-token pairs: a 64-token leaf scores 63 predictions.
+        for (int j = 0; j < BTM_CORPUS_SCORE_T; j++) {
+            uint16_t a, b;
+            memcpy(&a, leaf + 2 * j, 2);
+            memcpy(&b, leaf + 2 * (j + 1), 2);
+            vin[w][j] = (int)a;
+            vtar[w][j] = (int)b;
+        }
+        // The tokens are uint16 out of the record, so they can name an id the model has no
+        // embedding for -- 65535 against a vocab of 16384. The proof must fold to the
+        // committed root, so in practice they are the real corpus's and all in range; this
+        // is the defence in depth, and it turns what would otherwise be a trap deep in
+        // gpt2_forward's index check into an ordinary "no valid solution".
+        for (int j = 0; j < BTM_CORPUS_SCORE_T; j++) {
+            if (vin[w][j] >= TRUNK_VOCAB || vtar[w][j] >= TRUNK_VOCAB) {
+                BTMLOG("no valid solution: window %d token %d out of vocab range "
+                       "(%d >= %d)\n", w, j,
+                       vin[w][j] > vtar[w][j] ? vin[w][j] : vtar[w][j], TRUNK_VOCAB);
+                return 1;
+            }
+        }
+        BTMLOG("window %d inputs:", w);
+        for (int j = 0; j < BTM_CORPUS_SCORE_T; j++) BTMLOG(" %d", vin[w][j]);
+        BTMLOG("\n");
     }
-    BTMLOG("inputs:");
-    for (int j = 0; j < BTM_CORPUS_SCORE_T; j++) BTMLOG(" %d", vin[j]);
-    BTMLOG("\n");
     return 0;
 }
 
-//! Score `rec` against the base state already held in `model`: one forward on the window,
-//! the record applied, a second forward on the SAME window, then the gate.
+//! Score `rec` against the base state already held in `model`: a forward on each of the
+//! BTM_GATE_WINDOWS windows, the record applied, a second forward on each of the SAME
+//! windows, then the gate on the MEANS.
 //! Returns 0 if the record is a valid solution, 1 if it is not. `*pbase` and `*pval` are
 //! written before the gate runs, so a rejected record still yields its numbers.
+//!
+//! WHY THE MEAN AND NOT k SEPARATE GATES. Requiring every window to pass would make the
+//! honest acceptance rate t^k and hand the forger the same multiplicative break; averaging
+//! shrinks the spread by sqrt(k) while leaving the means where they are, which is the
+//! whole point (llmc/btmmoe.h). Measured at k=2 it takes a zero-work record from 25
+//! attempts per acceptance to 158.
+//!
+//! The windows are summed in ordinal order and divided by k, so the result is a fixed
+//! sequence of single-rounded f32 operations and every verifier that agrees on the
+//! individual losses agrees on the mean. k=2 makes the division exact.
 static int btmv_score(GPT2* model, const uchar* rec, size_t rec_len,
-                      const int* vin, const int* vtar, uint32_t nbits, float gate_g,
-                      float* pbase, float* pval) {
-    gpt2_forward(model, (int*)vin, (int*)vtar, 1, BTM_CORPUS_SCORE_T);
-    float base_loss = model->mean_loss;
-    BTMLOG("base loss %f\n", base_loss);
+                      const int vin[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T],
+                      const int vtar[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T],
+                      uint32_t nbits, float gate_g, float* pbase, float* pval) {
+    float base_loss = 0.0f;
+    for (int w = 0; w < BTM_GATE_WINDOWS; w++) {
+        gpt2_forward(model, (int*)vin[w], (int*)vtar[w], 1, BTM_CORPUS_SCORE_T);
+        BTMLOG("base loss window %d %f\n", w, model->mean_loss);
+        base_loss += model->mean_loss;
+    }
+    base_loss /= (float)BTM_GATE_WINDOWS;
+    BTMLOG("base loss %f (mean of %d windows)\n", base_loss, BTM_GATE_WINDOWS);
 
     {
         size_t moe_offsets[BTMMOE_NUM_TENSORS];
@@ -1756,26 +1849,30 @@ static int btmv_score(GPT2* model, const uchar* rec, size_t rec_len,
             return 1;
         }
     }
-    // Same B,T as the baseline forward, so the activation buffers are reused rather than
-    // reallocated -- and, more to the point, the two losses come from the same code path
-    // over the same tokens, differing only in the weights.
+    // Same B,T and the same windows in the same order as the baseline pass, so the
+    // activation buffers are reused rather than reallocated -- and, more to the point, the
+    // losses come from the same code path over the same tokens, differing only in the
+    // weights.
     //
-    // GAS: THIS SECOND FORWARD COSTS THE WHOLE MARGIN. src/dynamicalgo/gasclasses.h sets
-    // each per-class limit as max(2 x trunk-count, count for a 0.5 s slice) -- calibrated
-    // against THIS algo, at 2x. One forward over 63 tokens is ~4.38e9 multiply-accumulates
-    // (69.5M active params per token: dense + top-4 experts + lm_head), so with 4 f32
-    // lanes and separate mul/add that is ~2.2e9 SIMD ops against GAS_LIMIT[GC_SIMD] =
-    // 5e9. One forward is ~44% of it; two are ~88%.
-    //
-    // So improvement scoring, which is what makes the gate measurable at all, leaves
-    // almost no headroom. Anything that multiplies the forward work -- more scored
-    // windows, a longer T, a larger top-k -- trips the budget, and tripping gas is not a
-    // slow verifier but a solution scored INVALID. Those counts are estimated from FLOPs,
-    // not measured; contrib/dynamicalgo/aot_harness runs the module under the node's own
-    // instrumentation and is what should settle them before this ships.
-    gpt2_forward(model, (int*)vin, (int*)vtar, 1, BTM_CORPUS_SCORE_T);
-    float val_loss = model->mean_loss;
-    BTMLOG("val loss %f\n", val_loss);
+    // GAS, MEASURED rather than estimated from FLOPs. src/test/dynamicalgo_gas_tests.cpp
+    // instruments the real module under the node's own metering; at k=1 on this geometry
+    // the whole run was GC_SIMD 2.615e9 and GC_SIMD_MEM 2.498e9, i.e. 52.3% and 50.0% of
+    // the pre-2026-12-11 caps. Scoring is nearly all of that, so k=2 lands at ~103.6% and
+    // the gas table was raised 1.25x to carry it, leaving ~19.5% headroom on the binding
+    // class. Tripping a class is not a slow verifier but a solution scored INVALID, so the
+    // margin matters: anything that multiplies the forward work again -- a third window, a
+    // longer T, a larger top-k -- needs the table re-derived and re-measured, not
+    // estimated. An earlier version of this comment put one forward at ~44% of GC_SIMD
+    // from a FLOP count; the measurement came out 2.615e9 for base plus delta together,
+    // and the geometry it described had already been replaced.
+    float val_loss = 0.0f;
+    for (int w = 0; w < BTM_GATE_WINDOWS; w++) {
+        gpt2_forward(model, (int*)vin[w], (int*)vtar[w], 1, BTM_CORPUS_SCORE_T);
+        BTMLOG("val loss window %d %f\n", w, model->mean_loss);
+        val_loss += model->mean_loss;
+    }
+    val_loss /= (float)BTM_GATE_WINDOWS;
+    BTMLOG("val loss %f (mean of %d windows)\n", val_loss, BTM_GATE_WINDOWS);
     uint32_t loss_bits;
     memcpy(&loss_bits, &val_loss, 4);
     BTMLOG("val loss bits = %08x\n", loss_bits);
@@ -1813,6 +1910,11 @@ static int btmv_score(GPT2* model, const uchar* rec, size_t rec_len,
     return 0;
 }
 
+//! The payout the harness injected alongside its commitment, so btmv_proof_window's
+//! binding check runs on the native path too rather than being skipped.
+static const unsigned char* btmv_harness_payout = NULL;
+static uint32_t btmv_harness_payout_len = 0;
+
 //! Native harness: score the LAST record of a flat chain buffer. The on-chain path is
 //! verify(), which takes the candidate from the block's solution and the base state from
 //! the chain imports; both share btmv_proof_window and btmv_score, so neither can drift
@@ -1849,8 +1951,15 @@ int gpt2_eval_trunk(float* ploss, float* pbase_loss, uchar* block_hash,
     else if (block_hash) memcpy(prev_head, block_hash, 32);
     else memcpy(prev_head, BTM_GENESIS_STATE_ID, 32);
 
-    int vin[BTM_CORPUS_SCORE_T], vtar[BTM_CORPUS_SCORE_T];
-    if (btmv_proof_window(cp + last_off, last_size, prev_head, vin, vtar) != 0) return 1;
+    // The harness supplies its own commitment (btmchain_set_commitment, called from
+    // main()), so the payout it checks against is the one it injected and the binding
+    // passes by construction. The CODE PATH is identical to the on-chain one -- payout,
+    // deposit and expiry are all checked -- but the DATA is local, so this path cannot
+    // test the commitment rule itself: earliest-wins and strictly-below live in the node.
+    int vin[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T], vtar[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T];
+    if (btmv_proof_window(cp + last_off, last_size, prev_head,
+                          btmv_harness_payout, btmv_harness_payout_len,
+                          vin, vtar) != 0) return 1;
 
     // The baseline is the chain WITHOUT this record: `last_off` is where it begins, so the
     // build stops just short of it. For a chain's first record that is 0 and the baseline
@@ -1893,6 +2002,42 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 32; i++) BTMLOG(" %02x", block_hash[i]);
             BTMLOG("\n");
         }
+    }
+
+    // The commitment the record is scored against. On chain this comes from
+    // chain.commitment -- the node's store, the confirming block's hash, the transaction
+    // fee and the slot distance -- and NONE of it is choosable. Here there is no store, so
+    // the harness injects one: the beacon both this and the native miner read out of
+    // btmc_dev_beacon (BTM_BEACON, else a sentinel), a fee that satisfies the minimum, and
+    // depth 1. BTM_PAYOUT sets the bound payout if the binding is worth exercising.
+    //
+    // So this path runs the SAME CODE as the chain -- payout, deposit and expiry are all
+    // checked in btmv_proof_window -- over LOCAL data. It cannot test the commitment rule
+    // itself: earliest-wins and strictly-below live in the node, and a record this harness
+    // accepts may still be rejected on chain for its commitment alone.
+    {
+        static uchar harness_payout[520];
+        uint32_t plen = 0;
+        const char* ph = getenv("BTM_PAYOUT");
+        if (ph) {
+            uchar* tmp = 0;
+            size_t n = hex_to_uchar(&tmp, ph);
+            if (n > 0 && n <= sizeof harness_payout) {
+                memcpy(harness_payout, tmp, n);
+                plen = (uint32_t)n;
+            }
+            free(tmp);
+        }
+        uchar beacon[32];
+        btmc_dev_beacon(beacon);
+        btmchain_set_commitment(beacon, (unsigned long long)BTM_COMMIT_MIN_FEE, 1,
+                                harness_payout, plen);
+        btmv_harness_payout = harness_payout;
+        btmv_harness_payout_len = plen;
+        BTMLOG("injected commitment: beacon");
+        for (int i = 0; i < 32; i++) BTMLOG(" %02x", beacon[i]);
+        BTMLOG(", fee %llu, depth 1, payout %u bytes\n",
+               (unsigned long long)BTM_COMMIT_MIN_FEE, plen);
     }
 
     const char* cpfname = "btm-cp-trunk.bin";
@@ -1954,8 +2099,6 @@ int main(int argc, char** argv) {
 // comes from the slot's earlier approved records via the chain imports. Nothing here
 // touches a filesystem, and the module imports nothing but chain.*.
 //
-// defines: the chain source and its fold-and-discard iterator
-#include "llmc/btmchain.h"
 // defines: the slot state imports (state_size/read/write)
 #include "llmc/btmstate.h"
 
@@ -2062,10 +2205,10 @@ int verify(const unsigned char* anchor_hash,
 {
     btmv_put_ab(out_ab);                 /* on every path, before anything can fail */
 
-    // The payout is bound by the solution's own seq=0 chunk and by the seed the node
-    // derives from it; this algo does not hash it, so the record is the same whoever is
-    // being paid. Named rather than silently ignored.
-    (void)payout; (void)payout_len;
+    // The payout is compared against what the record's commitment bound, inside
+    // btmv_proof_window. Until 2026-12 this algo ignored it -- (void)payout -- which made
+    // every relayed solution a bearer instrument: verify() returned the same verdict
+    // whoever was being paid, so re-wrapping someone else's bytes cost one input and a fee.
 
     if (nonce_len == 0 || nonce_len > BTMV_RECORD_MAX) return 1;
 
@@ -2172,8 +2315,13 @@ int verify(const unsigned char* anchor_hash,
 
     // Proof before anything expensive: everything btmv_proof_window checks is in the
     // record, so a bad proof costs a few hashes rather than a gigabyte of state read.
-    int vin[BTM_CORPUS_SCORE_T], vtar[BTM_CORPUS_SCORE_T];
-    if (btmv_proof_window(nonce, nonce_len, prev_head, vin, vtar) != 0) return 1;
+    // The payout IS read now, through btmv_proof_window's commitment check -- it is no
+    // longer (void)payout. That is the binding seed hashing was supposed to provide and
+    // cannot for this algo, since a trained weight delta is not an answer to a challenge.
+    int vin[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T], vtar[BTM_GATE_WINDOWS][BTM_CORPUS_SCORE_T];
+    if (btmv_proof_window(nonce, nonce_len, prev_head, payout, payout_len, vin, vtar) != 0) {
+        return 1;
+    }
 
     // THE BASE STATE, read rather than rebuilt. The node holds the folded weights off
     // chain (src/dynamicalgo/statedb.h) and this reads them: 1.076 GB of memcpy against
