@@ -2452,27 +2452,52 @@ int main(int argc, char** argv) {
         return 1;
     }
     printf("best improvement = %+.8f (base %f -> %f)\n", best_improv, best_base, best_loss);
-    if (!btmmoe_gate_passes(best_base, best_loss)) {
-        // Appended anyway: this is a local experiment chain, and refusing would hide the
-        // failures that the measurements are made of. On a real chain the record simply
-        // would not be a solution -- a verifier rejects it and the miner retries, exactly
-        // as with a nonce that misses its target. At 1/64 roughly 40% of honest
-        // full-effort attempts land here, which is difficulty, not a defect.
+
+    // A REJECTED RECORD IS NOT APPENDED. This used to append anyway, on the reasoning that
+    // a local experiment chain should not hide the failures its measurements are made of
+    // -- and that was true of the measurements, but not of the FILE. A chain grown that
+    // way is internally consistent, since each record still chains over its predecessor,
+    // yet it chains over records a real slot would have SKIPPED: btmv_prev_head probes the
+    // verdict and walks past a rejected block, so on chain the head sequence and the state
+    // never include one. Every depth-dependent figure read off such a file is therefore a
+    // figure from a chain that cannot exist, and the file itself cannot be verified
+    // end to end -- which is how btm-cp-trunk.bin ended up unverifiable.
+    //
+    // On a real chain nothing is lost by refusing: the record is simply not a solution, a
+    // verifier rejects it and the miner retries, exactly as with a nonce that misses its
+    // target. At the current gate roughly a quarter of honest full-effort attempts land
+    // here, which is difficulty rather than a defect.
+    //
+    // BTM_APPEND_REJECTED is the escape hatch, because deliberately building a chain of
+    // failures is a legitimate thing to want -- it just must not be the default, and it
+    // must say so loudly enough that nobody later wonders why their figures do not
+    // reproduce.
+    const int gate_passed = btmmoe_gate_passes(best_base, best_loss);
+    if (!gate_passed) {
         // Wording is conditional on purpose: this fires BEFORE the BTM_NO_APPEND check
-        // below, and claiming "appending anyway" when the run is deliberately not
-        // appending is exactly the kind of log line that sends someone hunting a
-        // non-existent bug.
+        // below, and claiming anything about appending when the run is deliberately not
+        // appending is the kind of log line that sends someone hunting a nonexistent bug.
         printf("WARNING: the best attempt FAILS the gate (needed %+.8f, got %+.8f). "
                "A real verifier would score it as having no valid solution.%s\n",
                btmmoe_gate_required(best_base), best_improv,
                getenv("BTM_NO_APPEND") ? ""
-                   : " Appending anyway because this is an experiment chain.");
+                   : (getenv("BTM_APPEND_REJECTED")
+                          ? " BTM_APPEND_REJECTED is set: appending it anyway, so this"
+                            " chain file no longer matches any chain a slot could have"
+                            " produced."
+                          : " Not appending it."));
     }
 
     // Measurement runs need the numbers without the side effect. Appending the best of n
     // attempts also appends the most selection-biased record there is -- the max of n
     // draws from an estimator whose noise exceeds its mean -- so a run done purely to
     // measure the improvement distribution would degrade the very chain it measures.
+    if (!gate_passed && !getenv("BTM_APPEND_REJECTED")) {
+        free(best_rec);
+        free(cp);
+        if (block_hash) free(block_hash);
+        return 1;
+    }
     if (getenv("BTM_NO_APPEND")) {
         printf("BTM_NO_APPEND set: not appending to %s (record was %zu bytes)\n",
                cpfname, best_rec_bytes);
