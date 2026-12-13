@@ -1837,7 +1837,7 @@ static int btmv_proof_window(const uchar* rec, size_t rec_len, const uchar prev_
 static int btmv_score(GPT2* model, const uchar* rec, size_t rec_len,
                       const int vin[BTM_GATE_K][BTM_CORPUS_SCORE_T],
                       const int vtar[BTM_GATE_K][BTM_CORPUS_SCORE_T],
-                      uint32_t nbits, float gate_g, float* pbase, float* pval) {
+                      float gate_g, float* pbase, float* pval) {
     float base_loss = 0.0f;
     for (int w = 0; w < BTM_GATE_K; w++) {
         gpt2_forward(model, (int*)vin[w], (int*)vtar[w], 1, BTM_CORPUS_SCORE_T);
@@ -1906,15 +1906,12 @@ static int btmv_score(GPT2* model, const uchar* rec, size_t rec_len,
     // Failing it means NO VALID SOLUTION -- the same fall-through as a malformed record
     // or a proof that does not fold. It never makes the containing block invalid.
     {
-        float scale = btmmoe_difficulty_scale(BTM_GATE_NBITS_0, nbits);
-        float required = btmmoe_gate_required_g(base_loss, nbits, gate_g);
+        float required = btmmoe_gate_required_g(base_loss, gate_g);
         uint32_t req_bits;
         memcpy(&req_bits, &required, 4);
-        BTMLOG("gate requires %+.8f (base %f * g %.9g, difficulty scale %g from nbits"
-               " %08x vs D0 %08x), bits = %08x\n",
-               required, base_loss, (double)gate_g, (double)scale,
-               nbits, (unsigned)BTM_GATE_NBITS_0, req_bits);
-        if (!btmmoe_gate_passes_g(base_loss, val_loss, nbits, gate_g)) {
+        BTMLOG("gate requires %+.8f (base %f * g %.9g), bits = %08x\n",
+               required, base_loss, (double)gate_g, req_bits);
+        if (!btmmoe_gate_passes_g(base_loss, val_loss, gate_g)) {
             BTMLOG("no valid solution: improvement %+.8f is below the required %+.8f\n",
                    improvement, required);
             return 1;
@@ -1934,7 +1931,7 @@ static uint32_t btmv_harness_payout_len = 0;
 //! the chain imports; both share btmv_proof_window and btmv_score, so neither can drift
 //! on a rule that decides validity.
 int gpt2_eval_trunk(float* ploss, float* pbase_loss, uchar* block_hash,
-                    uchar* cp, size_t cp_bytes, uint32_t nbits) {
+                    uchar* cp, size_t cp_bytes) {
     GPT2 model;
     BTM_TIMER(t0, t1);
     BTM_TICK(t0);
@@ -1986,7 +1983,7 @@ int gpt2_eval_trunk(float* ploss, float* pbase_loss, uchar* block_hash,
     // history. Every record in it is one a verifier accepted, so counting would give
     // V == W and the HARDEST possible gate, which is the wrong answer for a dev harness.
     // The on-chain path reads real verdicts and retargets; see verify().
-    int r = btmv_score(&model, cp + last_off, last_size, vin, vtar, nbits,
+    int r = btmv_score(&model, cp + last_off, last_size, vin, vtar,
                        BTM_GATE_FRACTION, pbase_loss, ploss);
     BTM_TICK(t1);
     BTMLOG("two forwards took %.3f s\n", BTM_ELAPSED(t0, t1));
@@ -2093,15 +2090,9 @@ int main(int argc, char** argv) {
     struct timespec start, end;
     clock_gettime(CLOCK_MONOTONIC, &start);
     float loss = -1.0f, base_loss = -1.0f;
-    // On-chain, nbits is a verify() parameter from the block being validated. Here it
-    // comes from the environment so the harness can exercise the scaling; the default
-    // reproduces D/D_0 = 1, i.e. the unscaled 1/64 rule.
-    uint32_t nbits = BTM_GATE_NBITS_0;
-    {
-        const char* s = getenv("BTM_NBITS");
-        if (s && *s) nbits = (uint32_t)strtoul(s, NULL, 0);
-    }
-    int ret = gpt2_eval_trunk(&loss, &base_loss, block_hash, cp, cp_bytes, nbits);
+    // BTM_NBITS IS GONE with the difficulty scaling it existed to exercise. The gate no
+    // longer reads nbits at all (llmc/btmmoe.h), so a knob for it would set nothing.
+    int ret = gpt2_eval_trunk(&loss, &base_loss, block_hash, cp, cp_bytes);
     clock_gettime(CLOCK_MONOTONIC, &end);
     double time_elapsed_s = (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) / 1e9;
     BTMLOG("eval took %.3f s (base %f, loss %f, improvement %+.8f)\n",
@@ -2231,6 +2222,13 @@ int verify(const unsigned char* anchor_hash,
     // btmv_proof_window. Until 2026-12 this algo ignored it -- (void)payout -- which made
     // every relayed solution a bearer instrument: verify() returned the same verdict
     // whoever was being paid, so re-wrapping someone else's bytes cost one input and a fee.
+    //
+    // nbits, by contrast, is now UNREAD. It is part of the ABI and the host passes it
+    // regardless, but this algo's gate stopped scaling by difficulty: the verdict
+    // controller cancels a scale factor in steady state while a swing in one eats its
+    // range (llmc/btmmoe.h). Named rather than silently ignored. It stays in the verdict
+    // cache key, which consensus cannot narrow -- it has no way to know an algo ignores it.
+    (void)nbits;
 
     if (nonce_len == 0 || nonce_len > BTMV_RECORD_MAX) return 1;
 
@@ -2361,7 +2359,7 @@ int verify(const unsigned char* anchor_hash,
     float gate_g = btmmoe_gate_fraction(valid, window);
 
     float base_loss = 0.0f, val_loss = 0.0f;
-    int rc = btmv_score(&model, nonce, nonce_len, vin, vtar, nbits, gate_g,
+    int rc = btmv_score(&model, nonce, nonce_len, vin, vtar, gate_g,
                         &base_loss, &val_loss);
     if (rc != 0) return rc;              /* not a solution: the state does not move */
 

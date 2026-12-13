@@ -528,11 +528,20 @@ def eval_window(g, params, path, factors_path, dev, seed):
     """Evaluate ONE 64-token window at zero delta and, optionally, with factors loaded.
 
     This exists to answer a question nothing else can: does this model compute the same
-    thing the C verifier does? The verifier prints `DIAG base` and `float-delta` for its
-    val window (B=1, T=64, derived from the record's delta bytes), so running the same
-    tokens through here and comparing both numbers says whether a disagreement is in the
-    BASE FORWARD or in how the delta is APPLIED. A trainer whose loss falls while the
-    verifier's rises is exactly the case this distinguishes.
+    thing the C verifier does? Run the same tokens through both and compare, and a
+    disagreement localises to either the BASE FORWARD or how the delta is APPLIED. A
+    trainer whose loss falls while the verifier's rises is exactly the case it separates.
+
+    TAKE THE TOKENS FROM THE VERIFIER'S OWN OUTPUT, not from a window index. The verifier
+    now scores BTM_GATE_K windows and prints each one's token ids as `window N inputs:`
+    along with a per-window `base loss window N` and `val loss window N`, then the mean of
+    each. Paste one window's ids into a file and compare against that window's pair of
+    figures, not against the mean -- and not against `DIAG base`/`float-delta`, which the
+    MINER prints over all k windows averaged.
+
+    An index would not help even if this took one: the window is no longer a function of
+    the record's delta bytes but of the beacon, the hash of the block that confirmed the
+    record's commitment (llmc/btmcorpus.h), so it cannot be derived from the record alone.
     """
     toks = [int(t) for t in open(path).read().split()]
     if len(toks) < 2:

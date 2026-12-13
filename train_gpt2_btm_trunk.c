@@ -2402,16 +2402,10 @@ int main(int argc, char** argv) {
     // picks whichever attempt drew the easiest 63 tokens. The improvement differences
     // that away: base and candidate are scored on the same window inside the verifier, so
     // the window's cost cancels and what remains is the delta's own contribution.
-    // Same nBits the verifier will use: popen inherits the environment, so one
-    // BTM_NBITS setting reaches both and the miner's PASS/FAIL matches the verdict.
-    uint32_t gate_nbits = BTM_GATE_NBITS_0;
-    {
-        const char* s = getenv("BTM_NBITS");
-        if (s && *s) gate_nbits = (uint32_t)strtoul(s, NULL, 0);
-    }
-    printf("gate: nbits %08x vs D0 %08x -> difficulty scale %g\n",
-           gate_nbits, (unsigned)BTM_GATE_NBITS_0,
-           (double)btmmoe_difficulty_scale(BTM_GATE_NBITS_0, gate_nbits));
+    // NO nBits HERE ANY MORE. The gate stopped scaling by difficulty, so there is nothing
+    // for the miner and the verifier to agree on beyond the gate fraction itself -- which
+    // they already do, since the verifier derives it from the same verdict history
+    // (llmc/btmmoe.h).
 
     float best_improv = -FLT_MAX;
     float best_loss = 0.0f, best_base = 0.0f;
@@ -2434,12 +2428,12 @@ int main(int argc, char** argv) {
             free(rec);
             continue;
         }
-        int passes = btmmoe_gate_passes(vbase, vloss, gate_nbits);
+        int passes = btmmoe_gate_passes(vbase, vloss);
         printf("main() attempt seed %u: improvement %+.8f (base %f -> %f; "
                "miner said %f, delta %+.3e) -- gate needs %+.8f: %s\n",
                seed_offset + (unsigned int)i, improv, vbase, vloss,
                advisory, (double)(advisory - vloss),
-               btmmoe_gate_required(vbase, gate_nbits), passes ? "PASS" : "FAIL");
+               btmmoe_gate_required(vbase), passes ? "PASS" : "FAIL");
         if (improv > best_improv) {
             best_improv = improv;
             best_loss = vloss;
@@ -2458,7 +2452,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     printf("best improvement = %+.8f (base %f -> %f)\n", best_improv, best_base, best_loss);
-    if (!btmmoe_gate_passes(best_base, best_loss, gate_nbits)) {
+    if (!btmmoe_gate_passes(best_base, best_loss)) {
         // Appended anyway: this is a local experiment chain, and refusing would hide the
         // failures that the measurements are made of. On a real chain the record simply
         // would not be a solution -- a verifier rejects it and the miner retries, exactly
@@ -2470,7 +2464,7 @@ int main(int argc, char** argv) {
         // non-existent bug.
         printf("WARNING: the best attempt FAILS the gate (needed %+.8f, got %+.8f). "
                "A real verifier would score it as having no valid solution.%s\n",
-               btmmoe_gate_required(best_base, gate_nbits), best_improv,
+               btmmoe_gate_required(best_base), best_improv,
                getenv("BTM_NO_APPEND") ? ""
                    : " Appending anyway because this is an experiment chain.");
     }

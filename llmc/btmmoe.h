@@ -209,13 +209,34 @@ loop and loss drifts slowly, so this should be stable, but it is worth simulatin
 it is relied on.
 */
 
-//! The nBits this algo activated at: D_0, the difficulty the gate calls 1.0.
-//! CONSENSUS and PLACEHOLDER -- must be pinned to the slot's actual nBits at activation
-//! before this ships. Until then it is set so that nbits == BTM_GATE_NBITS_0 gives a
-//! scale of exactly 1 and the gate behaves as the unscaled 1/64 rule.
-#ifndef BTM_GATE_NBITS_0
-#define BTM_GATE_NBITS_0 0x1d00ffffu
-#endif
+//! THE DIFFICULTY SCALING IS GONE (2026-12-13), and with it the D_0 constant that was
+//! still a placeholder. The requirement was base_loss * g * (D/D_0); it is now base_loss
+//! * g.
+//!
+//! THE CONTROLLER CANCELS A SCALE FACTOR. Its setpoint fixes the acceptance rate, which
+//! fixes the requirement relative to the population's improvement distribution, so the
+//! PRODUCT g * (D/D_0) is the controlled quantity and g simply moves to offset whatever
+//! the scale does. In steady state the scale changed nothing about the bar.
+//!
+//! What it did change was everything around it. A difficulty swing had to be absorbed by
+//! g, out of the 2,435x each way that W=720/K=64 provides -- and a large enough swing
+//! saturates the loop, which is the failure that forced K from 64 to 32 once already. It
+//! also assumed PoW hashrate tracks available ML compute, where the verdict loop measures
+//! the thing itself. And D_0 had to be pinned in a module that is immutable once voted
+//! in, the same aging problem the commitment deposit had before a median replaced it.
+//!
+//! The nBits term was never a feedback loop anyway -- the note above says so:
+//! fall-through means a slot's block rate, and hence its nBits, is independent of whether
+//! anyone can meet the gate, which is exactly why the verdict loop was added. It survived
+//! only as a scale factor, and a scale factor the controller cancels is not worth a
+//! consensus constant.
+//!
+//! TO REVIVE IT, if hashrate should one day raise the bar independently of observed
+//! acceptance: btmmoe_difficulty_scale below is retained and unused. D_0 does NOT have to
+//! become a constant again -- the genesis block already knows it. verify() is handed
+//! nbits, the genesis path is where the state is created, and 4 bytes of state would
+//! carry D_0 for the slot's life (the declared size check becomes nb + 4). Bound the
+//! result, or a wide swing will saturate the controller as described.
 
 /*
 SOLUTION-RATE RETARGETING.
@@ -559,6 +580,10 @@ static inline float btmmoe_gate_fraction(uint32_t valid, uint32_t window) {
     return (float)g;
 }
 
+//! RETAINED BUT UNUSED. The gate no longer scales by difficulty -- see the note above
+//! BTM_GATE_FRACTION's neighbourhood for why -- and this is kept only so reviving the idea
+//! does not mean re-deriving the exact arithmetic below.
+//!
 //! D/D_0 = target_0/target, from two compact nBits values.
 //!
 //! Computed from the compact FIELDS rather than by materialising two 256-bit targets and
@@ -603,26 +628,29 @@ static inline float btmmoe_difficulty_scale(uint32_t nbits0, uint32_t nbits) {
 //! retarget down to the slot's pow limit, which drives `required` toward zero, and a
 //! zero requirement would admit a record that changes nothing -- or, with the >= test,
 //! one that makes the model worse by nothing at all. A record must improve the model to
-//! be a solution, at any difficulty; that is the floor the scaling may not erode.
+//! be a solution, at any gate fraction; that is the floor retargeting may not erode.
 //! The requirement, given a gate fraction `g`. `g` is BTM_GATE_FRACTION when no verdict
 //! history is available and btmmoe_gate_fraction(V, W) when it is.
-static inline float btmmoe_gate_required_g(float base_loss, uint32_t nbits, float g) {
-    return base_loss * g * btmmoe_difficulty_scale(BTM_GATE_NBITS_0, nbits);
+//!
+//! TAKES NO nbits. It used to, for a D/D_0 factor the controller cancelled; a parameter
+//! that cannot change the answer is worse than no parameter, because the next reader
+//! assumes the gate tracks difficulty.
+static inline float btmmoe_gate_required_g(float base_loss, float g) {
+    return base_loss * g;
 }
 
-static inline int btmmoe_gate_passes_g(float base_loss, float val_loss, uint32_t nbits,
-                                       float g) {
+static inline int btmmoe_gate_passes_g(float base_loss, float val_loss, float g) {
     float improvement = base_loss - val_loss;
-    float required = btmmoe_gate_required_g(base_loss, nbits, g);
+    float required = btmmoe_gate_required_g(base_loss, g);
     return improvement > 0.0f && improvement >= required;
 }
 
 //! The unretargeted forms, at the base fraction. Used where no verdict history exists.
-static inline int btmmoe_gate_passes(float base_loss, float val_loss, uint32_t nbits) {
-    return btmmoe_gate_passes_g(base_loss, val_loss, nbits, BTM_GATE_FRACTION);
+static inline int btmmoe_gate_passes(float base_loss, float val_loss) {
+    return btmmoe_gate_passes_g(base_loss, val_loss, BTM_GATE_FRACTION);
 }
-static inline float btmmoe_gate_required(float base_loss, uint32_t nbits) {
-    return btmmoe_gate_required_g(base_loss, nbits, BTM_GATE_FRACTION);
+static inline float btmmoe_gate_required(float base_loss) {
+    return btmmoe_gate_required_g(base_loss, BTM_GATE_FRACTION);
 }
 
 // fill the 18 MoE parameter tensor sizes (Vp = padded vocab)
