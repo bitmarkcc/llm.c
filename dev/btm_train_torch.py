@@ -724,6 +724,14 @@ def main():
     opt = torch.optim.Adam(trainable, lr=args.lr, betas=(0.9, 0.999), eps=1e-8)
     amp = {"fp32": None, "bf16": torch.bfloat16, "fp16": torch.float16}[args.dtype]
 
+    # Check the output path is writable BEFORE training, not after. A missing parent
+    # directory surfaced as a FileNotFoundError in write_factors at the end of an
+    # 8000-step run, discarding 36 minutes of GPU for a mkdir.
+    out_dir = os.path.dirname(os.path.abspath(args.out))
+    os.makedirs(out_dir, exist_ok=True)
+    if not os.access(out_dir, os.W_OK):
+        sys.exit(f"--out {args.out}: {out_dir} is not writable")
+
     data = Shards(args.corpus, dev)
     # Seed the training walk from the CHAIN TIP, exactly as the C miner does
     # (train_gpt2_btm_trunk.c: `memcpy(&data_seed, block_hash, 4)`, little-endian, and
