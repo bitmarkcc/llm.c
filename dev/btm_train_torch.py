@@ -650,8 +650,9 @@ def main():
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--seed", type=int, default=1, help="attempt seed: LoRA A init + experts")
     ap.add_argument("--data-seed", type=int, default=None,
-                    help="defaults to BTM2_BASE_SEED; the C miner derives it from "
-                         "block_hash so every miner at a height trains on the same tokens")
+                    help="defaults to the chain tip's first 4 bytes (BTM2_BASE_SEED at "
+                         "genesis), matching the C miner, so every miner at a height "
+                         "trains on the same tokens and each record gets a fresh slice")
     ap.add_argument("--device", default=None)
     ap.add_argument("--dtype", default="fp32", choices=["fp32", "bf16", "fp16"])
     ap.add_argument("--holdout", type=int, default=256,
@@ -724,10 +725,27 @@ def main():
     amp = {"fp32": None, "bf16": torch.bfloat16, "fp16": torch.float16}[args.dtype]
 
     data = Shards(args.corpus, dev)
-    data_seed = args.data_seed if args.data_seed is not None else BASE_SEED
+    # Seed the training walk from the CHAIN TIP, exactly as the C miner does
+    # (train_gpt2_btm_trunk.c: `memcpy(&data_seed, block_hash, 4)`, little-endian, and
+    # BTM2_BASE_SEED at genesis where there is no predecessor to key on).
+    #
+    # A fixed default here is not a harmless difference of opinion with the C miner: the
+    # walk is sequential from a seeded start, so one seed means one 8.19M-token slice, and
+    # the chain then re-fits that same slice once per record. The held-out loss decays
+    # geometrically -- measured +3.22, +0.25, +0.17, +0.11, +0.086, +0.059 over six
+    # records, a ratio near 0.70 -- until it falls under the gate's flat 1/128-of-base
+    # bar and mining stops. That reads exactly like the geometry running out of capacity,
+    # which it is not: the corpus is 108 shards and the chain was walking one slice of it.
+    if args.data_seed is not None:
+        data_seed = args.data_seed
+    elif tip == b"\xee" * 32:              # btmcache_genesis_tip: the bare init
+        data_seed = BASE_SEED
+    else:
+        data_seed = int.from_bytes(tip[:4], "little")
     tok = args.steps * args.batch * args.seqlen
     print(f"train: B={args.batch} T={args.seqlen} steps={args.steps} -> {tok:,} tokens"
-          f"   lr={args.lr}  dtype={args.dtype}  data seed {data_seed}")
+          f"   lr={args.lr}  dtype={args.dtype}  data seed {data_seed}"
+          f" ({'given' if args.data_seed is not None else 'from the chain tip'})")
 
     hw = data.holdout(args.holdout, args.seqlen, args.holdout_seed) if args.holdout else None
     if hw is not None:
