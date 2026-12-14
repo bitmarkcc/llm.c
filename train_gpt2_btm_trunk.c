@@ -2507,6 +2507,39 @@ int main(int argc, char** argv) {
         size_t written = fwrite(best_rec, 1, best_rec_bytes, cpf);
         printf("wrote %zu bytes (record) to %s\n", written, cpfname);
         fcloseCheck(cpf);
+
+        // ADVANCE THE STATE CACHE OVER THE RECORD JUST APPENDED, and this is not an
+        // optimisation. The cache is written during the BASE build, which by construction
+        // excludes the record being mined, so after an append the file on disk describes
+        // the chain MINUS its newest record.
+        //
+        // The C verifier does not care: it reads the chain file too and folds whatever the
+        // cache is missing. dev/btm_train_torch.py cannot. It loads this file as its base
+        // and has no record parser at all, so a stale cache makes it fit the SAME base
+        // twice -- two records that improve one base rather than a chain of them, and
+        // independently trained deltas do not compose (measured: stacking four of them
+        // took the loss from 6.09 to 7.79). It showed up as two GPU runs reporting an
+        // identical held-out loss before training, 9.874732, and the same state tip.
+        //
+        // Failing safe is not enough of a defence. The miner scores against the real
+        // chain state, so a delta fitted to a stale base is simply rejected by the gate --
+        // but that costs a full training run to discover.
+        //
+        // Costs one fold and one 281 MB write per record, against ~9 minutes of training.
+        {
+            uchar* full = (uchar*)mallocCheck(cp_bytes + best_rec_bytes);
+            memcpy(full, cp, cp_bytes);
+            memcpy(full + cp_bytes, best_rec, best_rec_bytes);
+            GPT2 cache_model;
+            // The miner's OWN base build, over the lengthened chain: its save carries the
+            // new record's head as the tip, and a cache hit covering everything but that
+            // record folds exactly one.
+            gpt2_build_base_trunk(&cache_model, TRUNK_LAYERS, full,
+                                  cp_bytes + best_rec_bytes);
+            gpt2_free(&cache_model);
+            free(full);
+            printf("state cache advanced over the appended record\n");
+        }
     }
 
     free(best_rec);
