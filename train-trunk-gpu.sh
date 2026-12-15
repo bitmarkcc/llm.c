@@ -18,10 +18,21 @@ CHAIN=${CHAIN:-btm-cp-trunk.bin}
 # unbalanced tree, so a record is 428,228 / 428,292 / 428,356 bytes. Counting by file size
 # under-reports the moment a short one lands, and the loop then re-mines a record number it
 # has already written.
-records() { python3 dev/btm_chain_records.py "$CHAIN" || exit 1; }
+#
+# HAVE is set rather than echoed because `exit 1` inside $(...) only kills the subshell:
+# the first version failed the count, substituted an empty string, and the loop condition
+# reported `[: : integer expected` instead of the parse error it had just printed.
+count_records() {
+    HAVE=$(python3 dev/btm_chain_records.py "$CHAIN")
+    case $HAVE in
+        ''|*[!0-9]*) echo "FATAL: cannot count records in $CHAIN" >&2; exit 1 ;;
+    esac
+}
 
-while [ "$(records)" -lt "$TARGET" ]; do
-    have=$(records)
+while :; do
+    count_records
+    have=$HAVE
+    [ "$have" -ge "$TARGET" ] && break
     steps=$STEPS
     ok=0
     for try in $(seq 1 "$RETRIES"); do
@@ -59,9 +70,12 @@ while [ "$(records)" -lt "$TARGET" ]; do
     if [ "$ok" -eq 0 ]; then
         echo "=== record $have: $RETRIES attempts failed, up to $((steps / 2)) steps."
         echo "=== The chain has stopped paying at this effort. The $have records already"
-        echo "=== written stay valid; raise STEPS and resume, or read it as the honest"
-        echo "=== answer that this geometry's useful work is exhausted."
+        echo "=== written stay valid. Raise STEPS and resume: at record 8, 2000 steps"
+        echo "=== moved the held-out loss by +0.001 and 8000 steps by +0.091 on the same"
+        echo "=== base, so a stall is far more likely to be the step budget than the"
+        echo "=== geometry running out."
         exit 1
     fi
 done
-echo "=== chain complete: $(records) records, $(stat -c%s "$CHAIN") bytes ==="
+count_records
+echo "=== chain complete: $HAVE records, $(stat -c%s "$CHAIN") bytes ==="

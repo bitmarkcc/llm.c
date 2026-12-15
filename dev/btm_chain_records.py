@@ -29,13 +29,22 @@ MAX_ENTRIES = 8192
 SPARSE, LORA_INT8, LORA_EXPERT, DENSE, CORPUS_PROOF = 0, 1, 2, 3, 4
 
 
-def entry_size(buf, off, C, H, E):
+class ParseError(Exception):
+    """Raised with the offset and entry that stopped the walk. A bare "wrong geometry?"
+    is not enough to debug with: the first version of this tool said exactly that on a
+    perfectly good chain because its dims table was missing the wte entry type."""
+
+
+def entry_size(buf, off, C, H, E, V):
     """Byte length of the entry at `off`, or None if it does not parse."""
     if off + 4 > len(buf):
         return None
     t, _layer, dtype, r = buf[off], buf[off + 1], buf[off + 2], buf[off + 3]
     if dtype == LORA_INT8:
-        dims = {4: (3 * C, C), 6: (C, C), 16: (E, C)}.get(t)
+        # btmmoe_lora_dims_r. Type 0 is wte/lm_head, (V, C) and no layer dimension --
+        # dev/btm_compact.py's lora_dims() omits it, which is a second reason that tool
+        # cannot parse a current chain.
+        dims = {0: (V, C), 4: (3 * C, C), 6: (C, C), 16: (E, C)}.get(t)
         if dims is None or r <= 0:
             return None
         return 4 + 4 + dims[0] * r + r * dims[1]
@@ -59,7 +68,7 @@ def entry_size(buf, off, C, H, E):
     return None
 
 
-def walk(buf, C, H, E):
+def walk(buf, C, H, E, V):
     """-> list of (offset, size, n_entries), or None if the file does not parse."""
     recs, off = [], 0
     while off < len(buf):
@@ -67,12 +76,17 @@ def walk(buf, C, H, E):
             return None
         n = int.from_bytes(buf[off + 32:off + 34], "little")
         if n == 0 or n > MAX_ENTRIES:
-            return None
+            raise ParseError(f"record {len(recs)} at offset {off}: entry count {n} is "
+                             f"not in 1..{MAX_ENTRIES} -- not a chain file?")
         o = off + HEADER_BYTES
-        for _ in range(n):
-            size = entry_size(buf, o, C, H, E)
+        for i in range(n):
+            size = entry_size(buf, o, C, H, E, V)
             if size is None or o + size > len(buf):
-                return None
+                raise ParseError(f"record {len(recs)} at offset {off}: entry {i} of {n} "
+                                 f"at offset {o} does not parse "
+                                 f"(type {buf[o] if o < len(buf) else '?'}, "
+                                 f"dtype {buf[o + 2] if o + 2 < len(buf) else '?'}, "
+                                 f"rank {buf[o + 3] if o + 3 < len(buf) else '?'})")
             o += size
         recs.append((off, o - off, n))
         off = o
@@ -85,6 +99,7 @@ def main():
     ap.add_argument("--channels", type=int, default=768, help="TRUNK_CHANNELS")
     ap.add_argument("--expert-hidden", type=int, default=192, help="MOE_H")
     ap.add_argument("--experts", type=int, default=16, help="MOE_E")
+    ap.add_argument("--vocab", type=int, default=16384, help="TRUNK_VOCAB, for wte")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="print each record's offset and size on stderr")
     args = ap.parse_args()
@@ -94,10 +109,14 @@ def main():
         return
 
     buf = open(args.chain, "rb").read()
-    recs = walk(buf, args.channels, args.expert_hidden, args.experts)
+    geom = (f"C={args.channels} H={args.expert_hidden} E={args.experts} "
+            f"V={args.vocab}")
+    try:
+        recs = walk(buf, args.channels, args.expert_hidden, args.experts, args.vocab)
+    except ParseError as e:
+        sys.exit(f"{args.chain}: {e}\n  walking with {geom}")
     if recs is None:
-        sys.exit(f"{args.chain}: does not parse with C={args.channels} "
-                 f"H={args.expert_hidden} E={args.experts} -- wrong geometry?")
+        sys.exit(f"{args.chain}: empty or truncated ({len(buf)} bytes), {geom}")
     if args.verbose:
         for i, (off, size, n) in enumerate(recs):
             print(f"  record {i}: offset {off}, {size} bytes, {n} entries",
