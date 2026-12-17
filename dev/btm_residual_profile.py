@@ -25,13 +25,30 @@ the residual grew far faster than the three that only READ it --
     fcw       0.0202 -> 0.0278  (1.4x)   reads
     routerw   0.0207 -> 0.0345  (1.7x)   reads
 
-WHAT THIS MEASURES, and the control that makes it conclusive. Per block: the rms of x
-going in, the rms of what the block adds, and their ratio. Records modify only types
-4/6/10/12/16 -- wte, wpe and every LayerNorm are untouched -- so **the rms entering block
-0 is identical in every state by construction**. If that column matches across states
-while the later ones diverge, the growth is entirely the blocks' accumulated writes and
-nothing else. If block 0's input differs, something is wrong with this script or with the
-states, and the rest of the numbers mean nothing.
+WHAT THIS MEASURES. Per block: the rms of x going in, the rms of what the block adds, and
+both of those divided by the rms entering block 0.
+
+Those last two columns are the point, and an earlier version of this script got it wrong.
+It asserted that the rms entering block 0 was identical in every state "by construction",
+because records modified only types 4/6/10/12/16 and left wte alone. That stopped being
+true when type 0 was added: wte now carries a delta per record and has grown about 2.9x,
+so block 0's input is NOT comparable across states and the old control aborted on a
+perfectly good pair.
+
+It is not merely cosmetic. Blocks read the residual through F.layer_norm, which is
+scale-invariant, so scaling the embedding by s leaves every block's ADDED vector
+unchanged and divides every added/x ratio by s -- a pure wte growth is indistinguishable
+from block inflation in that ratio. Normalising by block 0's input removes it:
+
+    grown_i     = rms(x_in at block i)  / rms(x_in at block 0)
+    added/emb_i = rms(added at block i) / rms(x_in at block 0)
+
+INFLATION is then grown_L rising across states while added/grown falls -- both measured
+in embedding units, so wte's own growth cannot fake either one.
+
+(wte is weight-tied -- logits = F.linear(hidden, wte) -- so its growth also scales the
+logits and sharpens the softmax. That is a separate effect on the loss, not measured
+here.)
 
 LoRA factors are zeroed, so this profiles the STATE, not any candidate record.
 """
@@ -128,11 +145,13 @@ def main():
     for path in args.states:
         rows, tip = profile_state(path, g, args, windows, dev)
         results.append((path, tip, rows))
+        emb = rows[0][1]                        # the embedding scale, divided out below
         print(f"=== {path}   tip {tip[:8].hex()}...")
-        print("  block   rms(x in)   rms(added)   added/x")
+        print("  block   rms(x in)   rms(added)   added/x     grown   added/emb")
         for (i, r_in, r_add, ratio) in rows:
-            print(f"  {i:<5d}  {r_in:10.4f}   {r_add:10.4f}   {ratio:8.3f}")
-        print(f"  residual rms entering block 0: {rows[0][1]:.4f}"
+            print(f"  {i:<5d}  {r_in:10.4f}   {r_add:10.4f}   {ratio:8.3f}"
+                  f"  {r_in / emb:8.3f}  {r_add / emb:10.4f}")
+        print(f"  residual rms entering block 0: {emb:.4f} (the embedding scale)"
               f"    leaving the last block: "
               f"{(rows[-1][1] ** 2 + rows[-1][2] ** 2) ** 0.5:.4f} (approx)\n")
 
@@ -145,29 +164,36 @@ def main():
     print("=" * 70)
     print(f"COMPARISON   early {os.path.basename(p0)} ({t0[:4].hex()})"
           f"  ->  late {os.path.basename(p1)} ({t1[:4].hex()})")
-    print("  block   rms(x) early    late   growth     added/x early    late   change")
+    e0, e1 = r0[0][1], r1[0][1]             # each state's own embedding scale
+    print("  block    grown early    late   change     added/x early    late   change")
     for (i, a_in, a_add, a_r), (_, b_in, b_add, b_r) in zip(r0, r1):
-        print(f"  {i:<5d}  {a_in:11.4f} {b_in:7.4f} {b_in / a_in:7.2f}x"
+        ga, gb = a_in / e0, b_in / e1
+        print(f"  {i:<5d}  {ga:11.3f} {gb:7.3f} {gb / ga:7.2f}x"
               f"   {a_r:14.3f} {b_r:7.3f} {b_r / a_r:7.2f}x")
 
-    ctrl = r1[0][1] / r0[0][1]
-    print(f"\nCONTROL -- rms entering block 0 should be IDENTICAL (records never touch "
-          f"wte/wpe):\n  early {r0[0][1]:.6f}   late {r1[0][1]:.6f}   ratio {ctrl:.6f}")
-    if abs(ctrl - 1.0) > 1e-3:
-        print("  *** THESE SHOULD MATCH. Something is wrong -- do not trust the rest.")
-        return 1
-    print("  matches, so any divergence below is the blocks' accumulated writes alone.")
-
-    grow = (r1[-1][1] ** 2 + r1[-1][2] ** 2) ** 0.5 / (r0[-1][1] ** 2 + r0[-1][2] ** 2) ** 0.5
+    # There is no identity control any more: wte carries a delta (type 0), so block 0's
+    # input legitimately differs between states. Report that factor instead of asserting
+    # it away, and keep it separate from what the blocks did.
+    emb = e1 / e0
+    blk = (r1[-1][1] / e1) / (r0[-1][1] / e0)
+    top = ((r1[-1][1] ** 2 + r1[-1][2] ** 2) ** 0.5
+           / (r0[-1][1] ** 2 + r0[-1][2] ** 2) ** 0.5)
     dil = sum(b / a for (_, _, _, a), (_, _, _, b) in zip(r0, r1)) / len(r0)
-    print(f"\nresidual at the top of the stack grew {grow:.2f}x")
-    print(f"mean per-block added/x changed by     {dil:.2f}x")
-    if grow > 1.3 and dil < 0.85:
+
+    print(f"\nembedding scale (rms entering block 0)   {e0:.4f} -> {e1:.4f}   {emb:.2f}x")
+    print(f"block inflation, embedding divided out                       {blk:.2f}x")
+    print(f"residual at the top of the stack, both together             {top:.2f}x")
+    print(f"mean per-block added/x changed by                           {dil:.2f}x")
+
+    if top > 1.3 and dil < 0.85:
         print("\nINFLATION CONFIRMED: the residual grew and every block's relative")
         print("contribution shrank in step. A record's delta is being diluted by the")
         print("magnitude already accumulated, which is a correctable drift rather than")
         print("the model saturating.")
-    elif grow < 1.15:
+        lead = "the embedding (wte)" if emb > blk else "the blocks' accumulated writes"
+        print(f"The larger share is {lead}: wte {emb:.2f}x vs blocks {blk:.2f}x. Both")
+        print("dilute, because a block reads through LayerNorm and cannot see either.")
+    elif top < 1.15:
         print("\nNOT INFLATION: the residual barely moved, so the decay in achievable")
         print("improvement has some other cause and this hypothesis is dead.")
     else:

@@ -64,8 +64,9 @@ while :; do
                ./train_gpt2_btm_trunk "" 1; then
             ok=1; break
         fi
-        echo "=== gate rejected it; retrying with a new seed at $((steps * 2)) steps ==="
         steps=$(( steps * 2 ))
+        [ "$try" -lt "$RETRIES" ] &&
+            echo "=== gate rejected it; retrying with a new seed at $steps steps ==="
     done
     if [ "$ok" -eq 0 ]; then
         echo "=== record $have: $RETRIES attempts failed, up to $((steps / 2)) steps."
