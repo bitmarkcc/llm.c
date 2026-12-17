@@ -648,6 +648,12 @@ def main():
     ap.add_argument("--batch", type=int, default=64, help="B; the GPU lever, see --help")
     ap.add_argument("--seqlen", type=int, default=64, help="T")
     ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--freeze-wte", action="store_true",
+                    help="ablation: pin wte's delta at zero, to measure how much of a "
+                         "record's gain is the embedding/lm_head rather than the blocks. "
+                         "The record still carries a zeroed type 0 entry, so its size, "
+                         "gas and proof count are unchanged -- compare against an "
+                         "unfrozen run on the same tip and step budget")
     ap.add_argument("--seed", type=int, default=1, help="attempt seed: LoRA A init + experts")
     ap.add_argument("--data-seed", type=int, default=None,
                     help="defaults to the chain tip's first 4 bytes (BTM2_BASE_SEED at "
@@ -717,6 +723,33 @@ def main():
 
     gen = torch.Generator(device=dev).manual_seed(args.seed)
     model = Trunk(g, params, None, sub, gen).to(dev)
+
+    # --freeze-wte asks the MARGINAL question that the state-swap decomposition in
+    # dev/btm_wte_probe.py cannot: how much of a record's gain is the embedding/lm_head
+    # rather than the blocks, here, at this tip, where the decay actually is.
+    #
+    # The swap test is invalid across trajectories because wte IS the lm_head. The final
+    # hidden representation lives in whatever basis the blocks settled on, so handing a
+    # state someone else's wte gives it a readout it cannot use: measured 9.087669 and
+    # 9.184417 nats against ln(16384) = 9.70 for uniform, i.e. chance, from states that
+    # scored 8.421708 and 5.197209 on their own wte. Freezing stays on ONE trajectory,
+    # so the comparison is a frozen record against an unfrozen one at the same tip, seed
+    # and step budget.
+    #
+    # B starts at zero, so zeroing A too and dropping both from the optimizer pins
+    # W_eff = w0 exactly for the whole run. write_factors still emits the type 0 entry,
+    # because lora_modules walks entry_list rather than the optimizer, and that is
+    # deliberate: the record keeps an identical size, entry count, proof count and gas
+    # cost, so the only thing this changes is the degree of freedom.
+    if args.freeze_wte:
+        with torch.no_grad():
+            model.wte.A.zero_()
+            model.wte.B.zero_()
+        model.wte.A.requires_grad_(False)
+        model.wte.B.requires_grad_(False)
+        print("--freeze-wte: wte's delta pinned at zero. The record still carries a type "
+              "0 entry of zeros, so its size, gas and proof count are unchanged.")
+
     trainable = [p for p in model.parameters() if p.requires_grad]
     print(f"trainable LoRA parameters: {sum(p.numel() for p in trainable):,} "
           f"of {n:,} ({100 * sum(p.numel() for p in trainable) / n:.3f}%)")
