@@ -220,14 +220,22 @@ class MoEBlock(nn.Module):
 
 
 class Trunk(nn.Module):
-    def __init__(self, g, params, offs, sub, gen):
+    def __init__(self, g, params, offs, sub, gen, wte_rank=None):
         super().__init__()
         self.g = g
         C, V = g["TRUNK_CHANNELS"], g["TRUNK_VOCAB"]
         # wte carries a delta now (record type 0). It is weight-tied, so one delta
         # moves both the input embedding and the lm_head -- which is the point: it is the
         # only parameter that can say what a token looks like at the OUTPUT.
-        self.wte = LoRA(params[0].view(V, C), RANK, gen)
+        #
+        # wte_rank lets that one entry carry a rank of its own (see --wte-rank). The
+        # verifier already permits it -- all four apply sites read `int r = e[3]` per
+        # entry and enforce no uniform rank -- but btm-factors.bin and the C miner still
+        # assume one rank for the whole record, so a run with wte_rank != RANK is a probe
+        # that cannot yet be written out. Default None keeps the uniform behaviour, so
+        # existing callers (btm_residual_profile.py, btm_wte_probe.py) are unaffected.
+        self.wte_rank = RANK if wte_rank is None else wte_rank
+        self.wte = LoRA(params[0].view(V, C), self.wte_rank, gen)
         self.register_buffer("wpe", params[1].view(MAX_SEQ_LEN, C), persistent=False)
         self.register_buffer("lnfw", params[14].view(C), persistent=False)
         self.register_buffer("lnfb", params[15].view(C), persistent=False)
@@ -370,7 +378,7 @@ def holdout_loss(model, windows, dev, chunk=64):
     return total / seen
 
 
-def delta_report(model, g, sub):
+def delta_report(model, g, sub, wte_rank=None):
     """Delta magnitude against the weights it perturbs, per matrix type.
 
     Adam moves each parameter by about `lr` per step almost independently of gradient
@@ -382,12 +390,20 @@ def delta_report(model, g, sub):
     2000 +0.226), so a rank-4 delta exceeding the weights it perturbs still generalises --
     it only occupies a 4-dimensional subspace, which is why it can be large in norm
     without replacing the model. This report is here to characterise a run, not to
-    condemn one."""
+    condemn one.
+
+    DO NOT compare the fcw/fcprojw base rms across runs with different seeds. entry_list
+    carries only the COMMITTED experts, so those two rows average over whichever 3-of-16
+    the seed picked, and a different subset is a different number. The dense rows (wte,
+    qkvw, attprojw, routerw) are seed-independent and do compare. A growth figure of
+    "fcprojw 0.005001 -> 0.028944, 5.79x" was once quoted from two runs with unequal
+    subsets and was not a measurement of anything."""
     names = {0: "wte", 4: "qkvw", 6: "attprojw", 10: "fcw", 12: "fcprojw",
              16: "routerw"}
     agg = {}
     with torch.no_grad():
-        for (t, _, _, _, _), mod in lora_modules(model, entry_list(g, sub), RANK):
+        for (t, _, _, _, _), mod in lora_modules(model, entry_list(g, sub), RANK,
+                                                 wte_rank):
             b = float(mod.w0.double().pow(2).mean().sqrt())
             d = float((mod.A @ mod.B).double().pow(2).mean().sqrt())
             agg.setdefault(t, []).append((b, d))
@@ -445,18 +461,24 @@ def sub_from_entries(entries, L):
     return [sorted(s) for s in sub]
 
 
-def lora_modules(model, entries, r):
-    """Walk the entry list and yield (entry, module) pairs, asserting shapes agree."""
+def lora_modules(model, entries, r, wte_rank=None):
+    """Walk the entry list and yield (entry, module) pairs, asserting shapes agree.
+
+    wte_rank overrides the expected rank for type 0 only, so a --wte-rank probe can still
+    be walked for reporting. Leave it None and every entry is checked against r.
+    """
     for (t, l, e, out_dim, in_dim) in entries:
         if t == 0:
             mod = model.wte                  # no layer; see entry_list
+            want = r if wte_rank is None else wte_rank
         else:
             blk = model.blocks[l]
             mod = (blk.fcw[e] if t == 10 else blk.fcprojw[e] if t == 12
                    else {4: blk.qkvw, 6: blk.attprojw, 16: blk.routerw}[t])
-        if tuple(mod.A.shape) != (out_dim, r) or tuple(mod.B.shape) != (r, in_dim):
-            sys.exit(f"entry (t={t} l={l} e={e}) is {out_dim}x{in_dim} in the file but "
-                     f"A{tuple(mod.A.shape)} B{tuple(mod.B.shape)} here")
+            want = r
+        if tuple(mod.A.shape) != (out_dim, want) or tuple(mod.B.shape) != (want, in_dim):
+            sys.exit(f"entry (t={t} l={l} e={e}) is {out_dim}x{in_dim} at rank {want} in "
+                     f"the file but A{tuple(mod.A.shape)} B{tuple(mod.B.shape)} here")
         yield (t, l, e, out_dim, in_dim), mod
 
 
@@ -654,6 +676,14 @@ def main():
                          "The record still carries a zeroed type 0 entry, so its size, "
                          "gas and proof count are unchanged -- compare against an "
                          "unfrozen run on the same tip and step budget")
+    ap.add_argument("--wte-rank", type=int, default=None,
+                    help=f"probe: give wte's entry a rank of its own instead of "
+                         f"BTM2_RANK={RANK}. wte gets the LEAST relative freedom of any "
+                         f"matrix in the record (0.545%% of its 12.58M weights at rank 4) "
+                         f"and supplies about two thirds of a record's gain, so it may be "
+                         f"rank-starved. The verifier allows a per-entry rank; "
+                         f"btm-factors.bin does not yet, so this trains and reports but "
+                         f"writes no factors")
     ap.add_argument("--seed", type=int, default=1, help="attempt seed: LoRA A init + experts")
     ap.add_argument("--data-seed", type=int, default=None,
                     help="defaults to the chain tip's first 4 bytes (BTM2_BASE_SEED at "
@@ -721,8 +751,15 @@ def main():
            for _ in range(g["TRUNK_LAYERS"])]
     print(f"experts per layer ({EXPERTS_PER_BLOCK} of {g['MOE_E']}): {sub}")
 
+    if args.wte_rank is not None:
+        if args.wte_rank < 1:
+            sys.exit(f"--wte-rank {args.wte_rank}: rank must be at least 1")
+        if args.freeze_wte:
+            sys.exit("--wte-rank and --freeze-wte contradict: one widens wte's delta, "
+                     "the other pins it at zero")
+
     gen = torch.Generator(device=dev).manual_seed(args.seed)
-    model = Trunk(g, params, None, sub, gen).to(dev)
+    model = Trunk(g, params, None, sub, gen, wte_rank=args.wte_rank).to(dev)
 
     # --freeze-wte asks the MARGINAL question that the state-swap decomposition in
     # dev/btm_wte_probe.py cannot: how much of a record's gain is the embedding/lm_head
@@ -753,6 +790,18 @@ def main():
     trainable = [p for p in model.parameters() if p.requires_grad]
     print(f"trainable LoRA parameters: {sum(p.numel() for p in trainable):,} "
           f"of {n:,} ({100 * sum(p.numel() for p in trainable) / n:.3f}%)")
+
+    if args.wte_rank is not None:
+        # What such a record WOULD cost, once btm-factors.bin and the miner carry a
+        # per-entry rank. wte's entry is V + C = 17,152 bytes per unit of rank; every
+        # other entry together is 89,216. Fixed overhead is 2,884 bytes: a 34-byte head,
+        # 776 of entry headers (25 LoRA entries at 8 plus 48 expert entries at 12), and
+        # two 1,037-byte corpus proofs. The ceiling is MAX_SOLUTION_TX_WEIGHT{3900000}/4
+        # from bitmark's src/policy/policy.h.
+        rec = 17152 * args.wte_rank + 89216 * RANK + 2884
+        print(f"--wte-rank {args.wte_rank}: wte at rank {args.wte_rank}, every other "
+              f"entry at {RANK}. Such a record would be {rec:,} bytes, "
+              f"{'within' if rec <= 975000 else 'OVER'} the 975,000-byte ceiling.")
 
     opt = torch.optim.Adam(trainable, lr=args.lr, betas=(0.9, 0.999), eps=1e-8)
     amp = {"fp32": None, "bf16": torch.bfloat16, "fp16": torch.float16}[args.dtype]
@@ -813,7 +862,20 @@ def main():
         print(f"\nheld-out loss {before:.6f} -> {after:.6f}   "
               f"improvement {before - after:+.6f}  (positive = better)")
         print("  this is the number that predicts the gate, NOT the per-step losses above")
-    delta_report(model, g, sub)
+    delta_report(model, g, sub, args.wte_rank)
+
+    if args.wte_rank is not None and args.wte_rank != RANK:
+        print(f"\nNOT writing {args.out}: btm-factors.bin carries ONE rank for the whole "
+              f"file\n  (magic | version | L | n_mat | r), its per-entry headers have no "
+              f"rank field at\n  all, and the C miner checks the file's rank against "
+              f"BTM2_RANK={RANK}. A mixed-rank\n  record cannot be assembled until all "
+              f"three learn a per-entry rank -- which is a\n  format change to the miner "
+              f"side only, since the verifier already reads r = e[3]\n  per entry and "
+              f"enforces nothing.")
+        print(f"\n  The held-out improvement above IS the probe's result. Compare it "
+              f"against a run\n  on this same tip, seed and step budget at the uniform "
+              f"rank {RANK}.")
+        return
 
     n_ent, nA, nB = write_factors(args.out, g, sub, model)
     print(f"\nwrote {args.out}: {n_ent} entries, {nA:,} A floats + {nB:,} B floats "
