@@ -45,8 +45,15 @@ from collections import defaultdict
 import numpy as np
 
 BTM2_HEADER_BYTES = 34  # 32B head + u16 n_entries
+DELTA_SPARSE = 0
 DELTA_LORA_INT8 = 1
 DELTA_LORA_EXPERT = 2
+DELTA_DENSE = 3
+DELTA_CORPUS_PROOF = 4
+
+# BTM2_PROOF_FIXED_BYTES: u32 + u64 + 128B + the depth in the last byte, then depth*32.
+PROOF_FIXED_BYTES = 4 + 8 + 128 + 1
+BTMC_MAX_DEPTH = 64
 
 # Candidate expert counts, tried until the record walk consumes the input exactly. E is
 # needed to SIZE a router entry (out = E), so it cannot be read out of the file -- and
@@ -60,8 +67,18 @@ def half_to_float(bits):
     return float(np.frombuffer(bits.to_bytes(2, "little"), dtype="<f2")[0])
 
 
-def lora_dims(tensor_type, C, E):
-    """Dense-LoRA dims, mirroring btmmoe_lora_dims_r."""
+def lora_dims(tensor_type, C, E, V):
+    """Dense-LoRA dims, mirroring btmmoe_lora_dims_r.
+
+    TYPE 0 IS wte/lm_head, (V, C), with no layer dimension. Leaving it out is why this
+    tool stopped parsing real chains: every record since 07da6e0 carries exactly one
+    type-0 entry, the walk hit an unknown type on the FIRST entry of the FIRST record,
+    and the only symptom was "does not parse ... wrong geometry?" -- which sent the E
+    auto-detector through all seven candidates to the same dead end. The identical
+    omission in dev/btm_compact.py has the identical effect.
+    """
+    if tensor_type == 0:
+        return V, C
     if tensor_type == 4:
         return 3 * C, C
     if tensor_type == 6:
@@ -76,20 +93,39 @@ def expert_dims(tensor_type, C, H):
     return (H, C) if tensor_type == 10 else (C, H)
 
 
-def parse_entry(buf, off, C, H, E):
+def parse_entry(buf, off, C, H, E, V):
     """One entry -> (size, key, A, B, scale) or None if it does not parse.
 
     `key` identifies the weight matrix the delta lands on, so deltas from different
-    records can be summed per matrix.
+    records can be summed per matrix. An entry that carries no LoRA factors to decompose
+    -- a corpus proof, or a sparse/dense delta -- parses to its size with key None, and
+    the walk steps over it. Returning None for those is what made this tool reject every
+    record a miner has produced since the proof became mandatory: a proof rides at the
+    END of each record, so the walk consumed all 73 delta entries and then failed.
     """
     if off + 4 > len(buf):
         return None
     tensor_type, layer, dtype, r = buf[off], buf[off + 1], buf[off + 2], buf[off + 3]
+
+    if dtype == DELTA_CORPUS_PROOF:
+        if off + PROOF_FIXED_BYTES > len(buf):
+            return None
+        depth = buf[off + PROOF_FIXED_BYTES - 1]
+        if depth > BTMC_MAX_DEPTH:
+            return None
+        return PROOF_FIXED_BYTES + depth * 32, None, None, None, 0.0
+
+    if dtype in (DELTA_SPARSE, DELTA_DENSE):
+        if off + 8 > len(buf):
+            return None
+        n = int.from_bytes(buf[off + 4:off + 8], "little")
+        return 8 + n * (4 if dtype == DELTA_DENSE else 8), None, None, None, 0.0
+
     if r <= 0:
         return None
 
     if dtype == DELTA_LORA_INT8:
-        dims = lora_dims(tensor_type, C, E)
+        dims = lora_dims(tensor_type, C, E, V)
         if dims is None:
             return None
         out, in_ = dims
@@ -149,7 +185,7 @@ def squared_singular_values(M):
 MAX_PLAUSIBLE_ENTRIES = 8192
 
 
-def walk_records(buf, C, H, E, first_only=False):
+def walk_records(buf, C, H, E, V, first_only=False):
     """All records in `buf` -> list of [(key, A, B, scale), ...]. None if it desyncs."""
     records = []
     off = 0
@@ -162,11 +198,12 @@ def walk_records(buf, C, H, E, first_only=False):
         o = off + BTM2_HEADER_BYTES
         entries = []
         for _ in range(n_entries):
-            got = parse_entry(buf, o, C, H, E)
+            got = parse_entry(buf, o, C, H, E, V)
             if got is None:
                 return None
             size, key, A, B, scale = got
-            entries.append((key, A, B, scale))
+            if key is not None:        # proofs and sparse/dense carry nothing to decompose
+                entries.append((key, A, B, scale))
             o += size
         records.append(entries)
         off = o
@@ -175,7 +212,7 @@ def walk_records(buf, C, H, E, first_only=False):
     return records if records else None
 
 
-def detect_E(buf, C, H):
+def detect_E(buf, C, H, V):
     """The only parameter the framing needs and the file cannot state.
 
     Candidates are screened against the FIRST record only -- a wrong E almost always
@@ -183,9 +220,9 @@ def detect_E(buf, C, H):
     slowest part of the tool. The winner is then validated over everything.
     """
     for E in E_CANDIDATES:
-        if walk_records(buf, C, H, E, first_only=True) is None:
+        if walk_records(buf, C, H, E, V, first_only=True) is None:
             continue
-        recs = walk_records(buf, C, H, E)
+        recs = walk_records(buf, C, H, E, V)
         if recs is not None:
             return E, recs
     return None, None
@@ -195,8 +232,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("files", nargs="+", help="chain record file(s), folded in order")
     ap.add_argument("--channels", type=int, default=768, help="C")
-    ap.add_argument("--expert-hidden", type=int, default=384, help="H (MOE_H)")
+    ap.add_argument("--expert-hidden", type=int, default=192, help="H (MOE_H)")
     ap.add_argument("--experts", type=int, default=0, help="E; 0 = auto-detect")
+    ap.add_argument("--vocab", type=int, default=16384,
+                    help="V (TRUNK_VOCAB), to size the type-0 wte entry")
     ap.add_argument("--rank", type=int, default=4, help="r a compaction would re-project to")
     ap.add_argument("--max-k", type=int, default=0, help="largest K to report; 0 = all")
     ap.add_argument("--sample", type=int, default=0,
@@ -206,19 +245,21 @@ def main():
     args = ap.parse_args()
 
     buf = b"".join(open(f, "rb").read() for f in args.files)
-    C, H = args.channels, args.expert_hidden
+    C, H, V = args.channels, args.expert_hidden, args.vocab
 
     if args.experts:
         E = args.experts
-        records = walk_records(buf, C, H, E)
+        records = walk_records(buf, C, H, E, V)
         if records is None:
-            sys.exit(f"does not parse with C={C} H={H} E={E}; try --experts 0 to auto-detect")
+            sys.exit(f"does not parse with C={C} H={H} E={E} V={V}; try --experts 0 to "
+                     f"auto-detect, and check H against MOE_H in llmc/btmtrunk_params.h")
     else:
-        E, records = detect_E(buf, C, H)
+        E, records = detect_E(buf, C, H, V)
         if E is None:
-            sys.exit(f"does not parse with C={C} H={H} and any E in {E_CANDIDATES}")
+            sys.exit(f"does not parse with C={C} H={H} V={V} and any E in {E_CANDIDATES}; "
+                     f"check H against MOE_H in llmc/btmtrunk_params.h")
 
-    print(f"{len(buf):,} bytes, {len(records)} record(s)   C={C} H={H} E={E} "
+    print(f"{len(buf):,} bytes, {len(records)} record(s)   C={C} H={H} E={E} V={V} "
           f"(E {'given' if args.experts else 'auto-detected'})")
     print(f"entries per record: {sorted({len(r) for r in records})}")
     if len(records) < 2:
@@ -265,9 +306,11 @@ def main():
     print("             = the fraction of squared Frobenius norm the BEST "
           f"rank-{args.rank} compaction keeps")
     print(f"baseline 1/K = what mutually independent deltas would give\n")
+    print(f"eff.rank     = participation ratio of the sum's spectrum: r if every record "
+          f"reused\n               one subspace, up to K*r if each picked a fresh one\n")
     print(f"{'K':>5}  {'baseline':>9}  {'tensor':<16}{'matrices':>9}"
-          f"{'touches':>9}{'mean':>9}{'min':>9}")
-    print("-" * 71)
+          f"{'touches':>9}{'mean':>9}{'min':>9}{'eff.rank':>10}{'ceiling':>9}")
+    print("-" * 90)
 
     # Sampling picks the SAME matrices at every K, so a row-to-row comparison down the
     # table is of one population rather than of different ones.
@@ -281,6 +324,7 @@ def main():
     for k in ks:
         by_type = defaultdict(list)
         touches = defaultdict(list)
+        eff = defaultdict(list)
         for key in chosen:
             (tensor_type, _layer, _expert) = key
             per_record = per_matrix[key]
@@ -305,6 +349,13 @@ def main():
                 continue
             by_type[tensor_type].append(float(sq[:args.rank].sum()) / energy)
             touches[tensor_type].append(len(in_span))
+            # EFFECTIVE RANK: how many directions the sum actually occupies, by the
+            # participation ratio (sum sigma^2)^2 / sum sigma^4. It is 1 for a rank-1
+            # sum, n for n equal directions, and unlike a "95% of energy" count it has no
+            # arbitrary cutoff. The ceiling is K*r if every record picked a fresh
+            # subspace; the floor is r if they all reuse one, and that floor is a hard
+            # asymptote on what the chain can ever express, however many records it mines.
+            eff[tensor_type].append(energy * energy / float((sq * sq).sum()))
 
         if not by_type:
             continue
@@ -313,9 +364,13 @@ def main():
             k_col = f"{k}" if i == 0 else ""
             base_col = f"{1.0 / k:.3f}" if i == 0 else ""
             name = type_names.get(tensor_type, str(tensor_type))
+            # The ceiling is per-matrix touches, not K: an expert matrix touched 3 times
+            # in a 60-record span can only ever span 3*r directions.
+            ceiling = args.rank * np.mean(touches[tensor_type])
             print(f"{k_col:>5}  {base_col:>9}  {name:<16}"
                   f"{len(vals):>9}{np.mean(touches[tensor_type]):>9.1f}"
-                  f"{np.mean(vals):>9.3f}{min(vals):>9.3f}")
+                  f"{np.mean(vals):>9.3f}{min(vals):>9.3f}"
+                  f"{np.mean(eff[tensor_type]):>10.1f}{ceiling:>9.0f}")
         print()
 
     if len(records) >= 8:
