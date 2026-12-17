@@ -13,6 +13,17 @@ STEPS=${STEPS:-2000}
 RETRIES=${RETRIES:-3}           # attempts per record before giving up
 SEED=${SEED:-1}                 # attempt seed: LoRA A init AND the expert subset
 CHAIN=${CHAIN:-btm-cp-trunk.bin}
+WTE_RANK=${WTE_RANK:-}          # empty = uniform BTM2_RANK; 16 measured 2.41x the gain
+
+# wte gets the LEAST relative freedom of any matrix in a record -- 68,608 LoRA parameters
+# against 12.58M weights, 0.545%, versus 1.042% for attprojw and 2.60% per committed
+# expert -- while supplying about two thirds of the gain. Measured on tip d789550e at 8000
+# steps, seed 1: +0.005162 with wte frozen, +0.015655 at the uniform rank 4, +0.037762
+# with wte alone at rank 16. That is 2.41x the gain for 1.48x the bytes.
+#
+# The record carries a rank per entry (the verifier always read it from e[3]; the factor
+# file and the miner learned to in v2), so this needs no consensus change. The ceiling is
+# wte rank 35 with everything else at 4, from MAX_SOLUTION_TX_WEIGHT/4 = 975,000 bytes.
 
 # Records are VARIABLE length -- a proof's depth depends on where its leaf sits in an
 # unbalanced tree, so a record is 428,228 / 428,292 / 428,356 bytes. Counting by file size
@@ -59,6 +70,7 @@ while :; do
         [ "$try" -gt 1 ] && seed=$(( have * 100 + try ))
         echo "=== record $have, attempt $try/$RETRIES (steps=$steps, seed=$seed) ==="
         hip-python dev/btm_train_torch.py --steps "$steps" --seed "$seed" \
+            ${WTE_RANK:+--wte-rank "$WTE_RANK"} \
             --out btm-factors.bin || exit 1
         if BTM_FACTORS=btm-factors.bin BTM_EVAL=./eval_gpt2_btm_trunk_f32 \
                ./train_gpt2_btm_trunk "" 1; then

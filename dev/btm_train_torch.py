@@ -229,11 +229,11 @@ class Trunk(nn.Module):
         # only parameter that can say what a token looks like at the OUTPUT.
         #
         # wte_rank lets that one entry carry a rank of its own (see --wte-rank). The
-        # verifier already permits it -- all four apply sites read `int r = e[3]` per
-        # entry and enforce no uniform rank -- but btm-factors.bin and the C miner still
-        # assume one rank for the whole record, so a run with wte_rank != RANK is a probe
-        # that cannot yet be written out. Default None keeps the uniform behaviour, so
-        # existing callers (btm_residual_profile.py, btm_wte_probe.py) are unaffected.
+        # verifier always permitted it -- all four apply sites read `int r = e[3]` per
+        # entry and enforce no uniform rank -- and factor file v2 plus the miner now carry
+        # it too, so such a record mines normally. Default None keeps the uniform
+        # behaviour, so existing callers (btm_residual_profile.py, btm_wte_probe.py) are
+        # unaffected.
         self.wte_rank = RANK if wte_rank is None else wte_rank
         self.wte = LoRA(params[0].view(V, C), self.wte_rank, gen)
         self.register_buffer("wpe", params[1].view(MAX_SEQ_LEN, C), persistent=False)
@@ -425,12 +425,19 @@ def delta_report(model, g, sub, wte_rank=None):
 # before trusting a byte of this.
 #
 #   magic "BTMF" | version u32 | L u32 | n_mat u32 | r u32
-#   n_mat x { type u8, layer u8, expert i16, out u32, in u32 }
+#   n_mat x { type u8, layer u8, expert i16, out u32, in u32, rank u32 }
 #   f32 A concatenated in entry order
 #   f32 B concatenated in entry order
+#
+# VERSION 2 ADDED THE PER-ENTRY RANK. Version 1 carried one rank for the whole file and
+# the C miner required it to equal BTM2_RANK, which made a mixed-rank record impossible
+# to assemble even though the verifier has always permitted one -- every apply site reads
+# `int r = e[3]` from the entry itself. The header's r is now only the file's
+# representative rank, kept for the miner's printout; the per-entry rank is authoritative
+# and the miner adopts it, so the rank allocation is the trainer's to decide.
 
 FACTOR_MAGIC = b"BTMF"
-FACTOR_VERSION = 1
+FACTOR_VERSION = 2
 
 
 def read_factors(path):
@@ -442,7 +449,21 @@ def read_factors(path):
         ver, L, n_mat, r = struct.unpack("<IIII", f.read(16))
         if ver != FACTOR_VERSION:
             sys.exit(f"{path}: version {ver}, expected {FACTOR_VERSION}")
-        entries = [struct.unpack("<BBhII", f.read(12)) for _ in range(n_mat)]
+        entries, ranks = [], []
+        for _ in range(n_mat):
+            t, l, e, o, i, er = struct.unpack("<BBhIII", f.read(16))
+            entries.append((t, l, e, o, i))      # 5-tuple: sub_from_entries unpacks this
+            ranks.append(er)
+        # The per-entry rank is authoritative; the header's is representative only. This
+        # reader and its consumers (--eval-window, --gate-stats) slice A and B with ONE
+        # stride, so refuse a mixed-rank file rather than mis-slice it. Mining does not
+        # come through here -- the C miner reads the file itself -- so a mixed-rank
+        # record can still be built and scored; only these diagnostics are limited.
+        if len(set(ranks)) != 1:
+            sys.exit(f"{path}: mixed ranks {sorted(set(ranks))}. read_factors slices A "
+                     f"and B with a single stride; teach it a per-entry stride before "
+                     f"evaluating a mixed-rank file this way.")
+        r = ranks[0]
         nA = sum(o * r for (_, _, _, o, _) in entries)
         nB = sum(r * i for (_, _, _, _, i) in entries)
         A = np.fromfile(f, dtype=np.float32, count=nA)
@@ -639,19 +660,29 @@ def entry_list(g, sub):
     return out
 
 
-def write_factors(path, g, sub, model):
+def write_factors(path, g, sub, model, wte_rank=None):
     entries = entry_list(g, sub)
-    A_parts, B_parts = [], []
+    A_parts, B_parts, ranks = [], [], []
     # lora_modules is the single entry -> module mapping and asserts the shapes, so the
-    # writer and the readers cannot drift apart.
-    for (t, l, e, out_dim, in_dim), mod in lora_modules(model, entries, RANK):
+    # writer and the readers cannot drift apart. The rank comes from the module itself
+    # rather than from RANK, so whatever the model was actually built with is what gets
+    # written -- a --wte-rank run cannot silently emit a file claiming rank 4.
+    for (t, l, e, out_dim, in_dim), mod in lora_modules(model, entries, RANK, wte_rank):
+        r = mod.A.shape[1]
+        if not 1 <= r <= 255:
+            sys.exit(f"entry (t={t} l={l} e={e}) has rank {r}; the record carries a rank "
+                     f"in one byte, so it must be 1..255")
+        ranks.append(r)
         A_parts.append(mod.A.detach().float().cpu().numpy().ravel())
         B_parts.append(mod.B.detach().float().cpu().numpy().ravel())
     with open(path, "wb") as f:
         f.write(FACTOR_MAGIC)
+        # The header rank is representative only (the miner prints it); per entry below
+        # is authoritative. RANK is the right representative because it is what every
+        # entry but a deliberately widened one carries.
         f.write(struct.pack("<IIII", FACTOR_VERSION, g["TRUNK_LAYERS"], len(entries), RANK))
-        for (t, l, e, out_dim, in_dim) in entries:
-            f.write(struct.pack("<BBhII", t, l, e, out_dim, in_dim))
+        for (t, l, e, out_dim, in_dim), r in zip(entries, ranks):
+            f.write(struct.pack("<BBhIII", t, l, e, out_dim, in_dim, r))
         np.concatenate(A_parts).astype(np.float32).tofile(f)
         np.concatenate(B_parts).astype(np.float32).tofile(f)
     return len(entries), sum(a.size for a in A_parts), sum(b.size for b in B_parts)
@@ -681,9 +712,10 @@ def main():
                          f"BTM2_RANK={RANK}. wte gets the LEAST relative freedom of any "
                          f"matrix in the record (0.545%% of its 12.58M weights at rank 4) "
                          f"and supplies about two thirds of a record's gain, so it may be "
-                         f"rank-starved. The verifier allows a per-entry rank; "
-                         f"btm-factors.bin does not yet, so this trains and reports but "
-                         f"writes no factors")
+                         f"rank-starved: measured +0.037762 held-out at wte rank 16 "
+                         f"against +0.015655 at the uniform rank 4, same tip and budget. "
+                         f"Carried per entry by the factor file (v2) and the record, so "
+                         f"such a record mines normally")
     ap.add_argument("--seed", type=int, default=1, help="attempt seed: LoRA A init + experts")
     ap.add_argument("--data-seed", type=int, default=None,
                     help="defaults to the chain tip's first 4 bytes (BTM2_BASE_SEED at "
@@ -799,9 +831,15 @@ def main():
         # two 1,037-byte corpus proofs. The ceiling is MAX_SOLUTION_TX_WEIGHT{3900000}/4
         # from bitmark's src/policy/policy.h.
         rec = 17152 * args.wte_rank + 89216 * RANK + 2884
+        if rec > 975000:
+            sys.exit(f"--wte-rank {args.wte_rank}: such a record is {rec:,} bytes, over "
+                     f"the 975,000-byte ceiling\n(MAX_SOLUTION_TX_WEIGHT{{3900000}}/4). "
+                     f"It would train for the full step budget and then be\nunminable, "
+                     f"so it is refused here. The ceiling allows wte rank 1..35 with "
+                     f"every\nother entry at {RANK}.")
         print(f"--wte-rank {args.wte_rank}: wte at rank {args.wte_rank}, every other "
-              f"entry at {RANK}. Such a record would be {rec:,} bytes, "
-              f"{'within' if rec <= 975000 else 'OVER'} the 975,000-byte ceiling.")
+              f"entry at {RANK}. Such a record is {rec:,} bytes, within the "
+              f"975,000-byte ceiling.")
 
     opt = torch.optim.Adam(trainable, lr=args.lr, betas=(0.9, 0.999), eps=1e-8)
     amp = {"fp32": None, "bf16": torch.bfloat16, "fp16": torch.float16}[args.dtype]
@@ -864,20 +902,7 @@ def main():
         print("  this is the number that predicts the gate, NOT the per-step losses above")
     delta_report(model, g, sub, args.wte_rank)
 
-    if args.wte_rank is not None and args.wte_rank != RANK:
-        print(f"\nNOT writing {args.out}: btm-factors.bin carries ONE rank for the whole "
-              f"file\n  (magic | version | L | n_mat | r), its per-entry headers have no "
-              f"rank field at\n  all, and the C miner checks the file's rank against "
-              f"BTM2_RANK={RANK}. A mixed-rank\n  record cannot be assembled until all "
-              f"three learn a per-entry rank -- which is a\n  format change to the miner "
-              f"side only, since the verifier already reads r = e[3]\n  per entry and "
-              f"enforces nothing.")
-        print(f"\n  The held-out improvement above IS the probe's result. Compare it "
-              f"against a run\n  on this same tip, seed and step budget at the uniform "
-              f"rank {RANK}.")
-        return
-
-    n_ent, nA, nB = write_factors(args.out, g, sub, model)
+    n_ent, nA, nB = write_factors(args.out, g, sub, model, args.wte_rank)
     print(f"\nwrote {args.out}: {n_ent} entries, {nA:,} A floats + {nB:,} B floats "
           f"({os.path.getsize(args.out):,} bytes)")
     print(f"next: BTM_FACTORS={args.out} ./train_gpt2_btm_trunk \"\" 1")

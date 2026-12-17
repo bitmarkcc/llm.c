@@ -1514,14 +1514,32 @@ void gpt2_build_base_trunk(GPT2 *model, int depth, uchar* cp, size_t cp_bytes) {
 //! the trainer and this file must be a loud error, never a silently mis-shaped record.
 //!
 //!   magic "BTMF" | version u32 | L u32 | n_mat u32 | r u32
-//!   n_mat x { type u8, layer u8, expert i16, out u32, in u32 }
+//!   n_mat x { type u8, layer u8, expert i16, out u32, in u32, rank u32 }
 //!   f32 A concatenated in entry order, then f32 B
+//!
+//! VERSION 2 ADDED THE PER-ENTRY RANK. Version 1 carried one rank for the whole file and
+//! this miner required it to equal BTM2_RANK, which made a mixed-rank record impossible
+//! to assemble even though the verifier has always permitted one -- every apply site
+//! reads `int r = e[3]` from the entry itself and enforces no uniform rank.
+//!
+//! The reason to permit it: wte gets the LEAST relative freedom of any matrix in the
+//! record (68,608 LoRA parameters against 12.58M weights, 0.545%, versus 1.042% for
+//! attprojw and 2.60% per committed expert) while supplying about two thirds of a
+//! record's gain. Measured on tip d789550e at 8000 steps, seed 1: +0.005162 held-out with
+//! wte frozen, +0.015655 at the uniform rank 4, and +0.037762 with wte alone at rank 16.
+//! That is 2.41x the gain for 1.48x the bytes, so a uniform rank was starving the one
+//! entry that works.
+//!
+//! The header's r is now only the file's representative rank, kept for the printout and
+//! no longer checked against BTM2_RANK. The per-entry rank is authoritative, and the
+//! record writer ADOPTS it rather than imposing its own: the trainer owns the allocation.
 #define BTM_FACTOR_MAGIC 0x464d5442u  /* "BTMF" little-endian */
-#define BTM_FACTOR_VERSION 1u
+#define BTM_FACTOR_VERSION 2u
 
 typedef struct {
     uint32_t n_mat, r;
     int* type; int* layer; int* expert; uint32_t* out; uint32_t* in_;
+    uint32_t* rank;        /* per entry; the record's e[3] is one byte, so 1..255 */
     size_t nA, nB;
     long a_off;            /* file offset where the A block begins */
 } btm_factors;
@@ -1544,25 +1562,32 @@ static int btm_factors_open(const char* path, int L, btm_factors* fx) {
         printf("BTM_FACTORS: trained for %u layers, this build is %d\n", fl, L);
         fclose(f); return -1;
     }
-    if (r != (uint32_t)BTM2_RANK) {
-        printf("BTM_FACTORS: rank %u, this format is %d\n", r, BTM2_RANK);
-        fclose(f); return -1;
-    }
     fx->n_mat = nm; fx->r = r;
     fx->type   = (int*)mallocCheck(nm * sizeof(int));
     fx->layer  = (int*)mallocCheck(nm * sizeof(int));
     fx->expert = (int*)mallocCheck(nm * sizeof(int));
     fx->out    = (uint32_t*)mallocCheck(nm * sizeof(uint32_t));
     fx->in_    = (uint32_t*)mallocCheck(nm * sizeof(uint32_t));
+    fx->rank   = (uint32_t*)mallocCheck(nm * sizeof(uint32_t));
     fx->nA = fx->nB = 0;
     for (uint32_t i = 0; i < nm; i++) {
-        uint8_t t = 0, l = 0; int16_t e = 0; uint32_t o = 0, in = 0;
+        uint8_t t = 0, l = 0; int16_t e = 0; uint32_t o = 0, in = 0, er = 0;
         if (fread(&t,1,1,f)!=1 || fread(&l,1,1,f)!=1 || fread(&e,2,1,f)!=1
-            || fread(&o,4,1,f)!=1 || fread(&in,4,1,f)!=1) {
+            || fread(&o,4,1,f)!=1 || fread(&in,4,1,f)!=1 || fread(&er,4,1,f)!=1) {
             printf("BTM_FACTORS: truncated entry table at %u\n", i); fclose(f); return -1;
         }
+        // The record stores an entry's rank in ONE byte (e[3]), so anything outside
+        // 1..255 cannot be expressed however well it trained. Caught here rather than
+        // silently truncated into a record that applies a different delta than the
+        // trainer measured.
+        if (er < 1 || er > 255) {
+            printf("BTM_FACTORS: entry %u has rank %u, must be 1..255 (the record "
+                   "carries it in one byte)\n", i, er);
+            fclose(f); return -1;
+        }
         fx->type[i]=t; fx->layer[i]=l; fx->expert[i]=e; fx->out[i]=o; fx->in_[i]=in;
-        fx->nA += (size_t)o * r; fx->nB += (size_t)r * in;
+        fx->rank[i]=er;
+        fx->nA += (size_t)o * er; fx->nB += (size_t)er * in;
     }
     fx->a_off = ftell(f);
     fclose(f);
@@ -1615,6 +1640,7 @@ static int btm_factors_read(const char* path, const btm_factors* fx,
 
 static void btm_factors_free(btm_factors* fx) {
     free(fx->type); free(fx->layer); free(fx->expert); free(fx->out); free(fx->in_);
+    free(fx->rank);
 }
 
 // One trunk mining attempt. LoRA factors on: attention (qkvw, attprojw), the
@@ -1715,7 +1741,18 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
     // verifier applies whatever entries a record carries and enforces no canonical list,
     // so records written before this still parse and score unchanged.
     int n_mat = 1 + L * (3 + 2 * TRUNK_EXPERTS_PER_BLOCK);
-    int r = BTM2_RANK;
+    // Per-entry rank; see btm_factors_open for why it is not one number. The TRAINER owns
+    // the allocation, so when factors come from a file this adopts the file's rank per
+    // entry, and the built-in training loop below runs at the uniform BTM2_RANK.
+    //
+    // The entry list is rebuilt here in canonical order and the file's table is in the
+    // same order, so index i lines up. That alignment is not assumed on trust:
+    // btm_factors_check validates every type, layer, expert and dimension against this
+    // list, and btm_factors_read validates the total A and B float counts, so a table in
+    // a different order fails there rather than quietly mis-sizing a record.
+    int* mrank = (int*)mallocCheck(n_mat * sizeof(int));
+    for (int i = 0; i < n_mat; i++)
+        mrank[i] = (have_factors && i < (int)fx.n_mat) ? (int)fx.rank[i] : BTM2_RANK;
     int* mtype = (int*)mallocCheck(n_mat * sizeof(int));
     int* mlayer = (int*)mallocCheck(n_mat * sizeof(int));
     int* mexpert = (int*)mallocCheck(n_mat * sizeof(int));
@@ -1735,7 +1772,7 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
         mtype[im] = 0; mlayer[im] = 0; mexpert[im] = -1; mout[im] = out; min_[im] = in;
         woff[im] = moe_offsets[0];
         aoff[im] = nA; boff[im] = nB; foff[im] = nW;
-        nA += (size_t)out * r; nB += (size_t)r * in; nW += (size_t)out * in;
+        nA += (size_t)out * mrank[im]; nB += (size_t)mrank[im] * in; nW += (size_t)out * in;
         im++;
     }
     for (int l = 0; l < L; l++) {
@@ -1747,7 +1784,7 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
             mtype[im] = type; mlayer[im] = l; mexpert[im] = -1; mout[im] = out; min_[im] = in;
             woff[im] = moe_offsets[type] + (size_t)l * (model.param_sizes[type] / L);
             aoff[im] = nA; boff[im] = nB; foff[im] = nW;
-            nA += (size_t)out * r; nB += (size_t)r * in; nW += (size_t)out * in;
+            nA += (size_t)out * mrank[im]; nB += (size_t)mrank[im] * in; nW += (size_t)out * in;
             im++;
         }
         for (int i = 0; i < TRUNK_EXPERTS_PER_BLOCK; i++) {
@@ -1759,7 +1796,7 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
                 mtype[im] = type; mlayer[im] = l; mexpert[im] = e; mout[im] = out; min_[im] = in;
                 woff[im] = btmmoe_expert_matrix_offset_h(type, l, e, C, MOE_H, MOE_E, moe_offsets);
                 aoff[im] = nA; boff[im] = nB; foff[im] = nW;
-                nA += (size_t)out * r; nB += (size_t)r * in; nW += (size_t)out * in;
+                nA += (size_t)out * mrank[im]; nB += (size_t)mrank[im] * in; nW += (size_t)out * in;
                 im++;
             }
         }
@@ -1869,7 +1906,7 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
                                (double)lr, (double)n_steps * lr);
     for (int step = 0; step < (have_factors ? 0 : n_steps); step++) {
         for (int i = 0; i < n_mat; i++) {
-            int out = mout[i], in = min_[i];
+            int out = mout[i], in = min_[i], r = mrank[i];
             float* W = model.params_memory + woff[i];
             memcpy(W, wfrozen + foff[i], (size_t)out * in * sizeof(float));
             const float* A = fA + aoff[i];
@@ -1889,7 +1926,7 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
         gpt2_zero_grad(&model);
         gpt2_backward(&model);
         for (int i = 0; i < n_mat; i++) {
-            int out = mout[i], in = min_[i];
+            int out = mout[i], in = min_[i], r = mrank[i];
             const float* dW = model.grads_memory + woff[i];
             const float* A = fA + aoff[i];
             const float* Bm = fB + boff[i];
@@ -1932,7 +1969,7 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
     size_t delta_bytes = 0;
     for (int i = 0; i < n_mat; i++) {
         size_t hdr = mexpert[i] < 0 ? 8 : 12;
-        delta_bytes += hdr + (size_t)mout[i] * r + (size_t)r * min_[i];
+        delta_bytes += hdr + (size_t)mout[i] * mrank[i] + (size_t)mrank[i] * min_[i];
     }
     // The corpus proof rides LAST, after every delta entry: the window index is derived
     // from a prefix of this very buffer that ends where the proof begins, which is what
@@ -1973,7 +2010,7 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
     uchar** rec_entry = (uchar**)mallocCheck((size_t)n_mat * sizeof(uchar*));
     for (int i = 0; i < n_mat; i++) {
         rec_entry[i] = e;
-        int out = mout[i], in = min_[i];
+        int out = mout[i], in = min_[i], r = mrank[i];
         uint16_t tensor_id = (uint16_t)((mlayer[i] << 8) | mtype[i]);
         memcpy(e, &tensor_id, 2);
         e[3] = (uchar)r;
@@ -2184,7 +2221,7 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
 
         // 2. the FLOAT delta, applied exactly as the training loop does.
         for (int i = 0; i < n_mat; i++) {
-            int out = mout[i], in = min_[i];
+            int out = mout[i], in = min_[i], r = mrank[i];
             float* W = model.params_memory + woff[i];
             memcpy(W, wfrozen + foff[i], (size_t)out * in * sizeof(float));
             const float* A = fA + aoff[i];
@@ -2204,7 +2241,7 @@ int gpt2_train_trunk(float* ploss, uchar** p_record, size_t* p_record_bytes,
         // 3. back to the QUANTIZED delta -- the state the record encodes, and the one
         //    the advisory val loss below must report.
         for (int i = 0; i < n_mat; i++) {
-            int out = mout[i], in = min_[i];
+            int out = mout[i], in = min_[i], r = mrank[i];
             uchar* ei = rec_entry[i];
             uint16_t sA, sB;
             int8_t* qA;
