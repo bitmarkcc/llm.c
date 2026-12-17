@@ -32,10 +32,23 @@ held-out loss. A minimum at alpha = 1 means the temperature is already tuned and
 gains are real. A minimum at alpha > 1 means the chain is still walking up a temperature
 gradient and some of its "learning" is that walk.
 
-TEST 2, the gain decomposition (needs two states, and it is the decisive one). Take the
-late state with ONLY wte swapped back to the early one, and the early state with ONLY wte
-swapped forward. That splits the total improvement into what the blocks learned and what
-wte's growth bought, with no modelling assumption in between.
+TEST 2, the gain decomposition (needs two states). Take the late state with ONLY wte
+swapped back to the early one, and the early state with ONLY wte swapped forward. That
+splits the total improvement into what the blocks learned and what wte's growth bought.
+
+TEST 2 HAS A HARD PRECONDITION, and the first run of this script violated it: the two
+states must share a genesis AND a record format. wte is the lm_head, so the final hidden
+representation lives in whatever basis the blocks settled on; two trajectories pick
+different bases, and swapping wte across them hands the model a readout it cannot use.
+Run against state-early.bin -- the pre-wte stalled chain, whose wte is GENESIS wte and so
+a random readout -- both cross-combinations scored 9.09 and 9.18 nats against ln(16384) =
+9.70 for uniform, i.e. chance, and the shares came out negative. The script now refuses
+to rule in that case instead of reporting a percentage of nonsense.
+
+The marginal question -- how much is wte contributing NOW, at the tip, where the decay is
+-- is better asked by training one record with the wte LoRA frozen at zero and comparing
+its held-out gain against an unfrozen record on the same tip. That stays on one
+trajectory and needs no basis swap.
 
 No training, no gradients: this is forward passes over the fixed holdout set. LoRA factors
 are zeroed, so it profiles the STATE. Note that every expert runs in every forward pass --
@@ -181,6 +194,30 @@ def main():
               "clean\n  early/late pair of one chain. Check they come from the same "
               "generation.")
         return 1
+
+    # Refuse to rule on an incoherent split. A share can only be negative if swapping wte
+    # made the model WORSE than the baseline it came from, which means the two states are
+    # not on one trajectory -- and then neither share means anything. The first run of
+    # this script hit exactly that and still printed a verdict, because the "blocks did
+    # the work" branch tested from_wte < 0.25 * total, which a negative from_wte passes.
+    if from_wte < 0 or from_blocks < 0:
+        print(f"\n  INCOHERENT: a share came out negative ({from_wte:+.6f} from wte, "
+              f"{from_blocks:+.6f}\n  from the blocks), so both cross-combinations are "
+              f"worse than the baseline\n  they were built from. No verdict.")
+        print("\n  The cause is almost always a mismatched readout basis. wte IS the "
+              "lm_head,\n  so the final hidden representation has to live in the basis "
+              "the blocks settled\n  on; two trajectories pick different bases, and "
+              "swapping wte between them hands\n  the model a readout it cannot use. "
+              f"Uniform on this vocab is "
+              f"{float(np.log(g['TRUNK_VOCAB'])):.2f} nats --\n  compare the numbers "
+              "above and see how close to chance they landed.")
+        print("\n  For this test the two states must share a genesis AND a record format. "
+              "An\n  early state from before type 0 existed has GENESIS wte by "
+              "construction, which\n  is a random readout, and that is not a valid "
+              "comparator for a chain that\n  trains wte. Regenerate the current chain's "
+              "own genesis instead.")
+        return 1
+
     print(f"\n  wte alone accounts for {100 * from_wte / total:.1f}% of the improvement, "
           f"the blocks for {100 * from_blocks / total:.1f}%")
     print("  (these need not sum to 100%: the two interact, and the residual is the "
