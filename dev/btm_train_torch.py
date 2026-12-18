@@ -29,6 +29,7 @@ PYTORCH_ROCM_ARCH=gfx906 from source. --device cpu works for correctness testing
 """
 import argparse
 import glob
+import math
 import os
 import struct
 import sys
@@ -378,12 +379,58 @@ def holdout_loss(model, windows, dev, chunk=64):
     return total / seen
 
 
+def lr_at(step, steps, peak, sched, warmup_frac, final_frac):
+    """The learning rate for `step`: linear warmup to `peak`, then decay towards
+    `final_frac * peak` over the remaining steps.
+
+    WHY THIS EXISTS. Until 2026-12-18 this trainer ran a constant lr and the delta it
+    wrote was the parameter state at whatever step the budget ran out on. That endpoint is
+    a random draw, not a converged point, and the log of records 17-21 is the measurement:
+
+      * within a run, the sampled training loss has sd 0.226 nats -- 5.7x the gate's
+        ~0.040 bar. One step's position in that spread dominates the record's quality.
+      * the five 8000-step attempts at seed 1 produced held-out gains of +0.0370, +0.0441,
+        -0.1545, -0.0017, +0.0117. TWO OF FIVE WERE NEGATIVE: the delta made the model
+        worse, after 36 minutes of GPU.
+      * record 19 attempt 1 had the LOWEST final training loss in the whole run (4.7351,
+        0.33 below its own run mean) and the WORST held-out delta (-0.154). Lowest
+        training loss, worst record. That is stopping on a lucky minibatch and nothing
+        else, and no amount of rank or step budget fixes it.
+
+    Decaying to zero makes the endpoint the centre of the basin rather than a point in it.
+    That matters here more than in ordinary training because the gate is an unbiased but
+    NOISY estimator of a delta's worth -- sd 0.0273 nats against a bar near 0.0396, so a
+    +0.040 delta is a coin flip and a +0.060 delta passes 77% of the time. Narrowing the
+    held-out distribution converts directly into pass rate, and killing the negative draws
+    recovers the ~40% of 8000-step attempts that were being thrown away.
+
+    Warmup is short (2% by default) and is there for the LoRA B factors, which start at
+    zero: the first steps carry no signal through them and a full-rate Adam step on a zero
+    product is pure noise injection into A.
+
+    NOT A CONSENSUS CHANGE. The trainer is off-consensus by construction -- a record
+    carries int8 factors, not a trace of how they were found (see the note above
+    btm_factors_open in train_gpt2_btm_trunk.c). Records 0-20 stay valid; they were simply
+    mined with `--lr-schedule constant`, which is still available to reproduce them."""
+    w = max(1, int(round(warmup_frac * steps))) if warmup_frac > 0 else 0
+    if step < w:
+        return peak * (step + 1) / w
+    if sched == "constant":
+        return peak
+    t = (step - w) / max(1, steps - w)            # 0 at the end of warmup, ->1 at the last
+    f = 1.0 - t if sched == "linear" else 0.5 * (1.0 + math.cos(math.pi * t))
+    return peak * (final_frac + (1.0 - final_frac) * f)
+
+
 def delta_report(model, g, sub, wte_rank=None):
     """Delta magnitude against the weights it perturbs, per matrix type.
 
     Adam moves each parameter by about `lr` per step almost independently of gradient
-    scale, so steps*lr -- not the token count -- bounds this ratio, and batch raises the
-    token count without raising it.
+    scale, so the INTEGRAL of the lr over the run -- not the token count -- bounds this
+    ratio, and batch raises the token count without raising it. Under the default cosine
+    schedule that integral is about steps*lr/2, so the same `--steps` and `--lr` now
+    produce roughly half the ratio a constant-lr run did; compare these rows only within
+    one schedule.
 
     DO NOT read a large ratio as over-training. Measured on the reserved held-out set,
     improvement rises monotonically through 208% (60 steps -0.004, 480 +0.063, 960 +0.163,
@@ -700,7 +747,22 @@ def main():
     ap.add_argument("--steps", type=int, default=2000)
     ap.add_argument("--batch", type=int, default=64, help="B; the GPU lever, see --help")
     ap.add_argument("--seqlen", type=int, default=64, help="T")
-    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--lr", type=float, default=1e-3, help="PEAK lr; see --lr-schedule")
+    ap.add_argument("--lr-schedule", choices=("cosine", "linear", "constant"),
+                    default="cosine",
+                    help="cosine (default) and linear decay from --lr towards "
+                         "--lr-final-frac; constant reproduces the pre-2026-12-18 recipe "
+                         "that mined records 0-20. A constant lr makes the written delta "
+                         "the parameter state at a random step: two of five 8000-step "
+                         "attempts on records 17-21 came out NEGATIVE, and the attempt "
+                         "with the lowest final training loss produced the worst record. "
+                         "See lr_at()")
+    ap.add_argument("--lr-final-frac", type=float, default=0.0,
+                    help="decay target as a fraction of --lr (default 0.0, i.e. to zero)")
+    ap.add_argument("--warmup", type=float, default=0.02,
+                    help="fraction of --steps spent warming up linearly to --lr. The LoRA "
+                         "B factors start at zero, so the first steps push no signal "
+                         "through them and a full-rate Adam step only injects noise into A")
     ap.add_argument("--freeze-wte", action="store_true",
                     help="ablation: pin wte's delta at zero, to measure how much of a "
                          "record's gain is the embedding/lm_head rather than the blocks. "
@@ -790,6 +852,11 @@ def main():
             sys.exit("--wte-rank and --freeze-wte contradict: one widens wte's delta, "
                      "the other pins it at zero")
 
+    if not 0.0 <= args.warmup < 1.0:
+        sys.exit(f"--warmup {args.warmup}: a FRACTION of --steps, in [0, 1)")
+    if not 0.0 <= args.lr_final_frac <= 1.0:
+        sys.exit(f"--lr-final-frac {args.lr_final_frac}: a fraction of --lr, in [0, 1]")
+
     gen = torch.Generator(device=dev).manual_seed(args.seed)
     model = Trunk(g, params, None, sub, gen, wte_rank=args.wte_rank).to(dev)
 
@@ -871,8 +938,15 @@ def main():
     else:
         data_seed = int.from_bytes(tip[:4], "little")
     tok = args.steps * args.batch * args.seqlen
+    n_warm = max(1, int(round(args.warmup * args.steps))) if args.warmup > 0 else 0
+    if args.lr_schedule == "constant":
+        sched_s = f"lr={args.lr} constant"
+    else:
+        sched_s = (f"lr={args.lr} {args.lr_schedule} to "
+                   f"{args.lr * args.lr_final_frac:g} over {args.steps - n_warm} steps"
+                   f"{f', warmup {n_warm}' if n_warm else ''}")
     print(f"train: B={args.batch} T={args.seqlen} steps={args.steps} -> {tok:,} tokens"
-          f"   lr={args.lr}  dtype={args.dtype}  data seed {data_seed}"
+          f"   {sched_s}  dtype={args.dtype}  data seed {data_seed}"
           f" ({'given' if args.data_seed is not None else 'from the chain tip'})")
 
     hw = data.holdout(args.holdout, args.seqlen, args.holdout_seed) if args.holdout else None
@@ -884,6 +958,10 @@ def main():
     model.train()
     for step, (x, y) in enumerate(
             data.batches(args.batch, args.seqlen, args.steps, data_seed)):
+        lr = lr_at(step, args.steps, args.lr, args.lr_schedule,
+                   args.warmup, args.lr_final_frac)
+        for grp in opt.param_groups:
+            grp["lr"] = lr
         opt.zero_grad(set_to_none=True)
         if amp is not None:
             with torch.autocast(device_type=dev.split(":")[0], dtype=amp):
@@ -892,8 +970,12 @@ def main():
             loss = model(x, y)
         loss.backward()
         opt.step()
+        # The lr is logged beside the loss because a per-step loss alone cannot tell a
+        # converging run from a run bouncing around a basin at full rate -- which is the
+        # distinction that cost records 19 and 20 their first attempt.
         if step % max(1, args.steps // 20) == 0 or step == args.steps - 1:
-            print(f"step {step:6d}/{args.steps}  loss {loss.item():.6f}", flush=True)
+            print(f"step {step:6d}/{args.steps}  loss {loss.item():.6f}  lr {lr:.3e}",
+                  flush=True)
 
     if hw is not None:
         after = holdout_loss(model, hw, dev)

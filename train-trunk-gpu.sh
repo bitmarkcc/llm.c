@@ -14,6 +14,7 @@ RETRIES=${RETRIES:-3}           # attempts per record before giving up
 SEED=${SEED:-1}                 # attempt seed: LoRA A init AND the expert subset
 CHAIN=${CHAIN:-btm-cp-trunk.bin}
 WTE_RANK=${WTE_RANK:-}          # empty = uniform BTM2_RANK; 16 measured 2.41x the gain
+LR_SCHEDULE=${LR_SCHEDULE:-}    # empty = the trainer's default (cosine); `constant` to ablate
 
 # wte gets the LEAST relative freedom of any matrix in a record -- 68,608 LoRA parameters
 # against 12.58M weights, 0.545%, versus 1.042% for attprojw and 2.60% per committed
@@ -24,6 +25,20 @@ WTE_RANK=${WTE_RANK:-}          # empty = uniform BTM2_RANK; 16 measured 2.41x t
 # The record carries a rank per entry (the verifier always read it from e[3]; the factor
 # file and the miner learned to in v2), so this needs no consensus change. The ceiling is
 # wte rank 35 with everything else at 4, from MAX_SOLUTION_TX_WEIGHT/4 = 975,000 bytes.
+
+# The trainer decays the lr to zero over the run (cosine, 2% warmup). It used to hold the
+# lr constant, which made the written delta the parameter state at whatever step the budget
+# ran out on -- a random point in a basin whose sampled training loss has sd 0.226 nats,
+# 5.7x the gate's ~0.040 bar. Records 17-21 are the measurement: of the five 8000-step
+# attempts at seed 1, held-out gains were +0.0370, +0.0441, -0.1545, -0.0017, +0.0117, so
+# two in five wrote a delta that made the model WORSE after 36 minutes of GPU; and the
+# attempt with the lowest final training loss in the whole run produced the worst record of
+# all. Set LR_SCHEDULE=constant to reproduce how records 0-20 were mined.
+#
+# Expect the delta/base ratios in the trainer's report to roughly HALVE at the same --steps
+# and --lr: Adam's displacement goes as the lr integral, and cosine's is steps*lr/2. That is
+# not a weaker record, it is the same budget spent converging instead of bouncing. Raise
+# STEPS, not --lr, if the gains come out short.
 
 # Records are VARIABLE length -- a proof's depth depends on where its leaf sits in an
 # unbalanced tree, so a record is 428,228 / 428,292 / 428,356 bytes. Counting by file size
@@ -71,6 +86,7 @@ while :; do
         echo "=== record $have, attempt $try/$RETRIES (steps=$steps, seed=$seed) ==="
         hip-python dev/btm_train_torch.py --steps "$steps" --seed "$seed" \
             ${WTE_RANK:+--wte-rank "$WTE_RANK"} \
+            ${LR_SCHEDULE:+--lr-schedule "$LR_SCHEDULE"} \
             --out btm-factors.bin || exit 1
         if BTM_FACTORS=btm-factors.bin BTM_EVAL=./eval_gpt2_btm_trunk_f32 \
                ./train_gpt2_btm_trunk "" 1; then
